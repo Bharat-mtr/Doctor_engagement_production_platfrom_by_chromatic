@@ -25,6 +25,8 @@ function safeFileName(fileName: string) {
   return fileName.toLowerCase().replace(/[^a-z0-9.\-_]/g, "-");
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const STORYBOARD_ARCHIVE_MAX_BYTES = 40 * 1024 * 1024;
 const STORYBOARD_SLIDE_MAX_COUNT = 50;
 const STORYBOARD_ALLOWED_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
@@ -379,7 +381,31 @@ async function upsertRequestAction(
   }
 
   const adminClient = createAdminClient();
-  const requestId = String(formData.get("request_id") ?? "").trim();
+  let requestId = String(formData.get("request_id") ?? "").trim();
+  const rawClientRequestId = String(formData.get("client_request_id") ?? "").trim();
+  const clientRequestId = UUID_PATTERN.test(rawClientRequestId) ? rawClientRequestId : "";
+  const alreadySavedRedirect = (id: string) => ({
+    redirectTo: status === "draft" ? `/requests/${id}` : "/dashboard",
+  });
+
+  if (!requestId && clientRequestId) {
+    const { data: priorAttempt } = await adminClient
+      .from("requests")
+      .select("id,created_by,status")
+      .eq("id", clientRequestId)
+      .maybeSingle<{ id: string; created_by: string; status: RequestStatus }>();
+
+    if (priorAttempt) {
+      if (priorAttempt.created_by !== user.id) {
+        throw new Error("Only your own drafts can be updated.");
+      }
+      if (priorAttempt.status !== "draft") {
+        return alreadySavedRedirect(priorAttempt.id);
+      }
+      requestId = priorAttempt.id;
+    }
+  }
+
   let savedRequestId = requestId;
   let isResubmit = false;
 
@@ -423,6 +449,7 @@ async function upsertRequestAction(
     const { data: insertedRequest, error } = await adminClient
       .from("requests")
       .insert({
+        ...(clientRequestId ? { id: clientRequestId } : {}),
         doctor_name: doctorName,
         company_id: profile.company_id,
         created_by: user.id,
@@ -433,6 +460,10 @@ async function upsertRequestAction(
       })
       .select("id")
       .single<{ id: string }>();
+
+    if (error?.code === "23505" && clientRequestId) {
+      return alreadySavedRedirect(clientRequestId);
+    }
 
     if (error || !insertedRequest) {
       console.error(error?.message ?? "Failed to save request.");
