@@ -16,6 +16,11 @@ import {
   SUPPORTING_PHOTO_FIELD_CONFIGS,
 } from "@/lib/supporting-photos";
 import { createClient } from "@/lib/supabase/client";
+import {
+  isRetryableUploadError,
+  readRequestFile,
+  uploadRequestAsset,
+} from "@/lib/upload-request-asset";
 import type { AdditionalReferencePhoto, SupportingPhoto } from "@/lib/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -40,10 +45,6 @@ const DOCTOR_TYPE_OPTIONS = [
   { value: "General", label: "General" },
 ] as const;
 
-function safeFileName(fileName: string) {
-  return fileName.toLowerCase().replace(/[^a-z0-9.\-_]/g, "-");
-}
-
 function buildInitialFormValues(
   initialDoctorName?: string,
   initialFormData?: Record<string, string>,
@@ -60,52 +61,75 @@ function buildInitialFormValues(
   return initialValues;
 }
 
-async function uploadReferenceAsset(file: File, prefix: string) {
-  const response = await fetch("/api/uploads/signed-url", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      bucket: "request-assets",
-      filename: `${prefix}-${safeFileName(file.name)}`,
-    }),
-  });
+const SAVE_RETRY_DELAYS_MS = [0, 1500, 4000];
+const SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
-  const payload = (await response.json()) as {
-    path?: string;
-    token?: string;
-    error?: string;
-  };
+function isConnectionError(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /failed to fetch|load failed|network|unexpected response was received/i.test(message);
+}
 
-  if (!response.ok || !payload.path || !payload.token) {
-    throw new Error(payload.error ?? "Failed to prepare asset upload.");
+type FormSnapshot = {
+  savedAt: number;
+  clientRequestId: string;
+  formValues: Record<string, string>;
+  journeyInputMode: "text" | "audio";
+  youngPhotoPath: string;
+  currentPhotoPath: string;
+  journeyAudioPath: string;
+  additionalReferencePhotos: AdditionalReferencePhoto[];
+  supportingPhotos: SupportingPhoto[];
+};
+
+function readFormSnapshot(key: string): FormSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) {
+      return null;
+    }
+    const snapshot = JSON.parse(raw) as FormSnapshot;
+    if (!snapshot?.savedAt || Date.now() - snapshot.savedAt > SNAPSHOT_MAX_AGE_MS) {
+      window.localStorage.removeItem(key);
+      return null;
+    }
+    return snapshot;
+  } catch {
+    return null;
   }
+}
 
-  const supabase = createClient();
-  const { error } = await supabase.storage
-    .from("request-assets")
-    .uploadToSignedUrl(payload.path, payload.token, file);
-
-  if (error) {
-    throw new Error(error.message);
+function writeFormSnapshot(key: string, snapshot: FormSnapshot) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(snapshot));
+  } catch {
+    // Storage full or blocked; the form still works without the backup copy.
   }
+}
 
-  return payload.path;
+function clearFormSnapshot(key: string) {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Storage blocked.
+  }
 }
 
 type ExtraReferenceSlot = {
   id: string;
   age: string;
   path: string;
-  file: File | null;
   previewUrl: string;
+  uploading: boolean;
+  uploadError: string;
 };
 
 type SupportingPhotoSlot = {
   id: string;
   fieldKey: string;
   path: string;
-  file: File | null;
   previewUrl: string;
+  uploading: boolean;
+  uploadError: string;
 };
 
 function createExtraReferenceSlots(
@@ -118,8 +142,9 @@ function createExtraReferenceSlots(
     id: `extra-ref-initial-${index}-${row.path}`,
     age: row.age,
     path: row.path,
-    file: null,
     previewUrl: "",
+    uploading: false,
+    uploadError: "",
   }));
 }
 
@@ -142,8 +167,9 @@ function createSupportingPhotoSlots(
         id: `supporting-initial-${row.fieldKey}-${idx}-${row.path}`,
         fieldKey: row.fieldKey,
         path: row.path,
-        file: null,
         previewUrl: "",
+        uploading: false,
+        uploadError: "",
       },
     ];
   }
@@ -162,7 +188,46 @@ interface NewRequestFormProps {
   initialSupportingPhotos?: SupportingPhoto[];
 }
 
-export function NewRequestForm({
+export function NewRequestForm(props: NewRequestFormProps) {
+  const snapshotKey = `doctor-request-form:${props.requestId ?? "new"}`;
+  const [restored, setRestored] = useState<FormSnapshot | null>(null);
+  const [fallbackRequestId] = useState(() => crypto.randomUUID());
+
+  useEffect(() => {
+    setRestored(readFormSnapshot(snapshotKey));
+  }, [snapshotKey]);
+
+  if (!restored) {
+    return (
+      <NewRequestFormInner
+        key="fresh"
+        {...props}
+        clientRequestId={fallbackRequestId}
+        snapshotKey={snapshotKey}
+      />
+    );
+  }
+
+  return (
+    <NewRequestFormInner
+      key="restored"
+      requestId={props.requestId}
+      initialDoctorName={restored.formValues.doctor_name ?? props.initialDoctorName}
+      initialFormData={restored.formValues}
+      initialYoungPhotoPath={restored.youngPhotoPath}
+      initialCurrentPhotoPath={restored.currentPhotoPath}
+      initialJourneyAudioPath={restored.journeyAudioPath}
+      initialAdditionalReferencePhotos={restored.additionalReferencePhotos}
+      initialSupportingPhotos={restored.supportingPhotos}
+      initialJourneyInputMode={restored.journeyInputMode}
+      clientRequestId={restored.clientRequestId || fallbackRequestId}
+      snapshotKey={snapshotKey}
+      wasRestored
+    />
+  );
+}
+
+function NewRequestFormInner({
   requestId,
   initialDoctorName,
   initialFormData,
@@ -171,7 +236,16 @@ export function NewRequestForm({
   initialJourneyAudioPath = "",
   initialAdditionalReferencePhotos,
   initialSupportingPhotos,
-}: NewRequestFormProps) {
+  initialJourneyInputMode,
+  clientRequestId,
+  snapshotKey,
+  wasRestored = false,
+}: NewRequestFormProps & {
+  initialJourneyInputMode?: "text" | "audio";
+  clientRequestId: string;
+  snapshotKey: string;
+  wasRestored?: boolean;
+}) {
   const router = useRouter();
   const formRef = useRef<HTMLFormElement>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -186,13 +260,55 @@ export function NewRequestForm({
   );
   const [youngPhotoPreviewUrl, setYoungPhotoPreviewUrl] = useState("");
   const [currentPhotoPreviewUrl, setCurrentPhotoPreviewUrl] = useState("");
-  const [extraReferenceSlots, setExtraReferenceSlots] = useState<ExtraReferenceSlot[]>(() =>
+  const [youngPhotoPath, setYoungPhotoPath] = useState(initialYoungPhotoPath);
+  const [currentPhotoPath, setCurrentPhotoPath] = useState(initialCurrentPhotoPath);
+  const [journeyAudioPath, setJourneyAudioPath] = useState(initialJourneyAudioPath);
+  const [youngUploading, setYoungUploading] = useState(false);
+  const [currentUploading, setCurrentUploading] = useState(false);
+  const [audioUploading, setAudioUploading] = useState(false);
+  const [youngUploadError, setYoungUploadError] = useState("");
+  const [currentUploadError, setCurrentUploadError] = useState("");
+  const [audioUploadError, setAudioUploadError] = useState("");
+  const youngAssetRef = useRef({ path: initialYoungPhotoPath, error: "" });
+  const currentAssetRef = useRef({ path: initialCurrentPhotoPath, error: "" });
+  const audioAssetRef = useRef({ path: initialJourneyAudioPath, error: "" });
+  const uploadGeneration = useRef<Record<string, number>>({});
+  const inflightUploads = useRef<Map<string, Promise<void>>>(new Map());
+  const pendingRetries = useRef<Map<string, () => void>>(new Map());
+  const [extraReferenceSlots, setExtraReferenceSlotsState] = useState<ExtraReferenceSlot[]>(() =>
     createExtraReferenceSlots(initialAdditionalReferencePhotos),
   );
-  const [supportingPhotoSlots, setSupportingPhotoSlots] = useState<
+  const extraSlotsRef = useRef(extraReferenceSlots);
+  const setExtraReferenceSlots = (
+    updater: ExtraReferenceSlot[] | ((current: ExtraReferenceSlot[]) => ExtraReferenceSlot[]),
+  ) => {
+    setExtraReferenceSlotsState((current) => {
+      const next = typeof updater === "function" ? updater(current) : updater;
+      extraSlotsRef.current = next;
+      return next;
+    });
+  };
+  const [supportingPhotoSlots, setSupportingPhotoSlotsState] = useState<
     Record<string, SupportingPhotoSlot[]>
   >(() => createSupportingPhotoSlots(initialSupportingPhotos));
+  const supportingSlotsRef = useRef(supportingPhotoSlots);
+  const setSupportingPhotoSlots = (
+    updater:
+      | Record<string, SupportingPhotoSlot[]>
+      | ((
+          current: Record<string, SupportingPhotoSlot[]>,
+        ) => Record<string, SupportingPhotoSlot[]>),
+  ) => {
+    setSupportingPhotoSlotsState((current) => {
+      const next = typeof updater === "function" ? updater(current) : updater;
+      supportingSlotsRef.current = next;
+      return next;
+    });
+  };
   const [journeyInputMode, setJourneyInputMode] = useState<"text" | "audio">(() => {
+    if (initialJourneyInputMode) {
+      return initialJourneyInputMode;
+    }
     if ((initialFormData?.personal_journey ?? "").trim()) {
       return "text";
     }
@@ -228,6 +344,42 @@ export function NewRequestForm({
     }
   };
 
+  const snapshotBody = useMemo(
+    () =>
+      JSON.stringify({
+        clientRequestId,
+        formValues,
+        journeyInputMode,
+        youngPhotoPath,
+        currentPhotoPath,
+        journeyAudioPath,
+        additionalReferencePhotos: extraReferenceSlots
+          .filter((slot) => slot.path || slot.age.trim())
+          .map((slot) => ({ path: slot.path, age: slot.age })),
+        supportingPhotos: Object.entries(supportingPhotoSlots).flatMap(([fieldKey, slots]) =>
+          slots.filter((slot) => slot.path).map((slot) => ({ fieldKey, path: slot.path })),
+        ),
+      }),
+    [
+      clientRequestId,
+      formValues,
+      journeyInputMode,
+      youngPhotoPath,
+      currentPhotoPath,
+      journeyAudioPath,
+      extraReferenceSlots,
+      supportingPhotoSlots,
+    ],
+  );
+  const initialSnapshotBody = useRef(snapshotBody);
+
+  useEffect(() => {
+    if (!wasRestored && snapshotBody === initialSnapshotBody.current) {
+      return;
+    }
+    writeFormSnapshot(snapshotKey, { ...JSON.parse(snapshotBody), savedAt: Date.now() });
+  }, [snapshotBody, snapshotKey, wasRestored]);
+
   useEffect(() => {
     return () => {
       if (youngPhotoPreviewUrl) {
@@ -241,25 +393,20 @@ export function NewRequestForm({
 
   useEffect(() => {
     return () => {
-      for (const slot of extraReferenceSlots) {
-        if (slot.previewUrl) {
+      for (const slot of extraSlotsRef.current) {
+        if (slot.previewUrl.startsWith("blob:")) {
           URL.revokeObjectURL(slot.previewUrl);
         }
       }
-    };
-  }, [extraReferenceSlots]);
-
-  useEffect(() => {
-    return () => {
-      for (const slots of Object.values(supportingPhotoSlots)) {
+      for (const slots of Object.values(supportingSlotsRef.current)) {
         for (const slot of slots) {
-          if (slot.previewUrl) {
+          if (slot.previewUrl.startsWith("blob:")) {
             URL.revokeObjectURL(slot.previewUrl);
           }
         }
       }
     };
-  }, [supportingPhotoSlots]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -303,7 +450,7 @@ export function NewRequestForm({
         if (!cancelled) {
           setExtraReferenceSlots((prev) =>
             prev.map((slot) => {
-              if (!slot.path || slot.previewUrl || slot.file) {
+              if (!slot.path || slot.previewUrl || slot.uploading) {
                 return slot;
               }
               const match = signedExtras.find((s) => s.id === slot.id);
@@ -334,7 +481,7 @@ export function NewRequestForm({
             for (const fieldKey of Object.keys(signedSupporting)) {
               const prevSlots = prev[fieldKey] ?? [];
               next[fieldKey] = prevSlots.map((slot) => {
-                if (!slot.path || slot.previewUrl || slot.file) {
+                if (!slot.path || slot.previewUrl || slot.uploading) {
                   return slot;
                 }
                 const match = signedSupporting[fieldKey]?.find((s) => s.id === slot.id);
@@ -374,12 +521,186 @@ export function NewRequestForm({
     setPreviewUrl(URL.createObjectURL(file));
   };
 
+  const rememberUpload = (key: string, task: Promise<void>) => {
+    const tracked = task.finally(() => {
+      if (inflightUploads.current.get(key) === tracked) {
+        inflightUploads.current.delete(key);
+      }
+    });
+    inflightUploads.current.set(key, tracked);
+  };
+
+  const forgetUpload = (key: string) => {
+    uploadGeneration.current[key] = (uploadGeneration.current[key] ?? 0) + 1;
+    pendingRetries.current.delete(key);
+  };
+
+  const storePickedFile = (
+    key: string,
+    file: File | undefined,
+    label: string,
+    prefix: string,
+    onStart: () => void,
+    onSuccess: (path: string) => void,
+    onError: (message: string) => void,
+  ) => {
+    forgetUpload(key);
+    if (!file || file.size <= 0) {
+      onError("");
+      return;
+    }
+
+    const send = (ready: File) => {
+      const generation = (uploadGeneration.current[key] ?? 0) + 1;
+      uploadGeneration.current[key] = generation;
+      pendingRetries.current.delete(key);
+      onStart();
+      rememberUpload(
+        key,
+        (async () => {
+          try {
+            const path = await uploadRequestAsset(ready, prefix, label);
+            if (uploadGeneration.current[key] === generation) {
+              onSuccess(path);
+            }
+          } catch (uploadError) {
+            if (uploadGeneration.current[key] !== generation) {
+              return;
+            }
+            if (isRetryableUploadError(uploadError)) {
+              pendingRetries.current.set(key, () => send(ready));
+            }
+            onError(
+              uploadError instanceof Error ? uploadError.message : `Couldn't upload the ${label}.`,
+            );
+          }
+        })(),
+      );
+    };
+
+    const readGeneration = (uploadGeneration.current[key] ?? 0) + 1;
+    uploadGeneration.current[key] = readGeneration;
+    onStart();
+    rememberUpload(
+      key,
+      (async () => {
+        try {
+          const ready = await readRequestFile(file, label);
+          if (uploadGeneration.current[key] === readGeneration) {
+            send(ready);
+          }
+        } catch (readError) {
+          if (uploadGeneration.current[key] === readGeneration) {
+            onError(readError instanceof Error ? readError.message : `Couldn't open the ${label}.`);
+          }
+        }
+      })(),
+    );
+  };
+
+  const retryFailedUploads = () => {
+    const retries = [...pendingRetries.current.values()];
+    pendingRetries.current.clear();
+    for (const retry of retries) {
+      retry();
+    }
+  };
+
+  const waitForUploads = async () => {
+    while (inflightUploads.current.size > 0) {
+      await Promise.all([...inflightUploads.current.values()]);
+    }
+  };
+
+  useEffect(() => {
+    const retryWhenBack = () => {
+      if (document.visibilityState === "visible" && navigator.onLine) {
+        retryFailedUploads();
+      }
+    };
+    window.addEventListener("online", retryWhenBack);
+    document.addEventListener("visibilitychange", retryWhenBack);
+    return () => {
+      window.removeEventListener("online", retryWhenBack);
+      document.removeEventListener("visibilitychange", retryWhenBack);
+    };
+  });
+
   const handleYoungPhotoChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    updatePreviewUrl(event.target.files?.[0], youngPhotoPreviewUrl, setYoungPhotoPreviewUrl);
+    const file = event.target.files?.[0];
+    updatePreviewUrl(file, youngPhotoPreviewUrl, setYoungPhotoPreviewUrl);
+    storePickedFile(
+      "young",
+      file,
+      "younger photo",
+      "young-photo",
+      () => {
+        setYoungUploading(true);
+        setYoungUploadError("");
+      },
+      (path) => {
+        youngAssetRef.current = { path, error: "" };
+        setYoungPhotoPath(path);
+        setYoungUploading(false);
+      },
+      (message) => {
+        youngAssetRef.current = { path: "", error: message };
+        setYoungPhotoPath("");
+        setYoungUploadError(message);
+        setYoungUploading(false);
+      },
+    );
   };
 
   const handleCurrentPhotoChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    updatePreviewUrl(event.target.files?.[0], currentPhotoPreviewUrl, setCurrentPhotoPreviewUrl);
+    const file = event.target.files?.[0];
+    updatePreviewUrl(file, currentPhotoPreviewUrl, setCurrentPhotoPreviewUrl);
+    storePickedFile(
+      "current",
+      file,
+      "current photo",
+      "current-photo",
+      () => {
+        setCurrentUploading(true);
+        setCurrentUploadError("");
+      },
+      (path) => {
+        currentAssetRef.current = { path, error: "" };
+        setCurrentPhotoPath(path);
+        setCurrentUploading(false);
+      },
+      (message) => {
+        currentAssetRef.current = { path: "", error: message };
+        setCurrentPhotoPath("");
+        setCurrentUploadError(message);
+        setCurrentUploading(false);
+      },
+    );
+  };
+
+  const handleJourneyAudioChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    storePickedFile(
+      "audio",
+      file,
+      "journey audio",
+      "journey-audio",
+      () => {
+        setAudioUploading(true);
+        setAudioUploadError("");
+      },
+      (path) => {
+        audioAssetRef.current = { path, error: "" };
+        setJourneyAudioPath(path);
+        setAudioUploading(false);
+      },
+      (message) => {
+        audioAssetRef.current = { path: "", error: message };
+        setJourneyAudioPath("");
+        setAudioUploadError(message);
+        setAudioUploading(false);
+      },
+    );
   };
 
   const addExtraReferenceSlot = () => {
@@ -389,12 +710,20 @@ export function NewRequestForm({
       }
       return [
         ...current,
-        { id: crypto.randomUUID(), age: "", path: "", file: null, previewUrl: "" },
+        {
+          id: crypto.randomUUID(),
+          age: "",
+          path: "",
+          previewUrl: "",
+          uploading: false,
+          uploadError: "",
+        },
       ];
     });
   };
 
   const removeExtraReferenceSlot = (id: string) => {
+    forgetUpload(`extra:${id}`);
     setExtraReferenceSlots((current) => {
       const slot = current.find((s) => s.id === id);
       if (slot?.previewUrl) {
@@ -420,10 +749,51 @@ export function NewRequestForm({
           URL.revokeObjectURL(slot.previewUrl);
         }
         if (!file || file.size === 0) {
-          return { ...slot, file: null, previewUrl: "" };
+          return { ...slot, path: "", previewUrl: "", uploading: false, uploadError: "" };
         }
-        return { ...slot, file, previewUrl: URL.createObjectURL(file) };
+        return {
+          ...slot,
+          path: "",
+          previewUrl: URL.createObjectURL(file),
+          uploading: true,
+          uploadError: "",
+        };
       }),
+    );
+    if (!file || file.size === 0) {
+      forgetUpload(`extra:${id}`);
+      return;
+    }
+    storePickedFile(
+      `extra:${id}`,
+      file,
+      "optional photo",
+      "reference-extra",
+      () => {
+        setExtraReferenceSlots((current) =>
+          current.map((slot) =>
+            slot.id === id ? { ...slot, uploading: true, uploadError: "" } : slot,
+          ),
+        );
+      },
+      (storedPath) => {
+        setExtraReferenceSlots((current) =>
+          current.map((slot) =>
+            slot.id === id
+              ? { ...slot, path: storedPath, uploading: false, uploadError: "" }
+              : slot,
+          ),
+        );
+      },
+      (message) => {
+        setExtraReferenceSlots((current) =>
+          current.map((slot) =>
+            slot.id === id
+              ? { ...slot, path: "", uploading: false, uploadError: message }
+              : slot,
+          ),
+        );
+      },
     );
   };
 
@@ -441,8 +811,9 @@ export function NewRequestForm({
             id: crypto.randomUUID(),
             fieldKey,
             path: "",
-            file: null,
             previewUrl: "",
+            uploading: false,
+            uploadError: "",
           },
         ],
       };
@@ -450,6 +821,7 @@ export function NewRequestForm({
   };
 
   const removeSupportingPhotoSlot = (fieldKey: string, id: string) => {
+    forgetUpload(`supporting:${id}`);
     setSupportingPhotoSlots((current) => {
       const slot = current[fieldKey]?.find((s) => s.id === id);
       if (slot?.previewUrl) {
@@ -477,11 +849,54 @@ export function NewRequestForm({
           URL.revokeObjectURL(slot.previewUrl);
         }
         if (!file || file.size === 0) {
-          return { ...slot, file: null, previewUrl: "" };
+          return { ...slot, path: "", previewUrl: "", uploading: false, uploadError: "" };
         }
-        return { ...slot, file, previewUrl: URL.createObjectURL(file) };
+        return {
+          ...slot,
+          path: "",
+          previewUrl: URL.createObjectURL(file),
+          uploading: true,
+          uploadError: "",
+        };
       }),
     }));
+    if (!file || file.size === 0) {
+      forgetUpload(`supporting:${id}`);
+      return;
+    }
+    const label = getSupportingPhotoConfig(fieldKey)?.label ?? "supporting photo";
+    storePickedFile(
+      `supporting:${id}`,
+      file,
+      label,
+      `supporting-${fieldKey}`,
+      () => {
+        setSupportingPhotoSlots((current) => ({
+          ...current,
+          [fieldKey]: (current[fieldKey] ?? []).map((slot) =>
+            slot.id === id ? { ...slot, uploading: true, uploadError: "" } : slot,
+          ),
+        }));
+      },
+      (storedPath) => {
+        setSupportingPhotoSlots((current) => ({
+          ...current,
+          [fieldKey]: (current[fieldKey] ?? []).map((slot) =>
+            slot.id === id
+              ? { ...slot, path: storedPath, uploading: false, uploadError: "" }
+              : slot,
+          ),
+        }));
+      },
+      (message) => {
+        setSupportingPhotoSlots((current) => ({
+          ...current,
+          [fieldKey]: (current[fieldKey] ?? []).map((slot) =>
+            slot.id === id ? { ...slot, path: "", uploading: false, uploadError: message } : slot,
+          ),
+        }));
+      },
+    );
   };
 
   const handleResumeUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -558,14 +973,8 @@ export function NewRequestForm({
     const formData = new FormData(form);
     const doctorName = String(formData.get("doctor_name") ?? "").trim();
     const doctorType = String(formData.get("field_doctor_type") ?? "").trim();
-    const youngPhoto = formData.get("young_photo");
-    const currentPhoto = formData.get("current_photo");
-    const journeyAudio = formData.get("journey_audio");
     const youngPhotoAge = String(formData.get("field_young_photo_age") ?? "").trim();
     const currentPhotoAge = String(formData.get("field_current_photo_age") ?? "").trim();
-    const existingYoungPhotoPath = String(formData.get("existing_young_photo_path") ?? "").trim();
-    const existingCurrentPhotoPath = String(formData.get("existing_current_photo_path") ?? "").trim();
-    const existingJourneyAudioPath = String(formData.get("existing_journey_audio_path") ?? "").trim();
 
     if (!doctorName) {
       setError("Please enter the doctor's full name.");
@@ -575,11 +984,9 @@ export function NewRequestForm({
       return;
     }
 
-    const hasNewYoungPhoto = youngPhoto instanceof File && youngPhoto.size > 0;
-    const hasNewCurrentPhoto = currentPhoto instanceof File && currentPhoto.size > 0;
-    const hasNewJourneyAudio = journeyAudio instanceof File && journeyAudio.size > 0;
-
-    const extrasWithPhoto = extraReferenceSlots.filter((s) => s.file || s.path);
+    const extrasWithPhoto = extraReferenceSlots.filter(
+      (slot) => slot.path || slot.uploading || slot.uploadError,
+    );
     if (extrasWithPhoto.length > MAX_ADDITIONAL_REFERENCE_PHOTOS) {
       setError(
         `You can add at most ${MAX_ADDITIONAL_REFERENCE_PHOTOS} optional photos (${MAX_REFERENCE_PHOTOS_TOTAL} reference photos in total).`,
@@ -590,7 +997,7 @@ export function NewRequestForm({
     }
 
     for (const slot of extraReferenceSlots) {
-      const hasImage = Boolean(slot.file || slot.path);
+      const hasImage = Boolean(slot.path || slot.uploading || slot.uploadError);
       const hasAge = Boolean(String(slot.age).trim());
       if (hasImage !== hasAge) {
         setError("Each optional reference photo needs both an age and an image.");
@@ -602,7 +1009,9 @@ export function NewRequestForm({
 
     for (const [fieldKey, slots] of Object.entries(supportingPhotoSlots)) {
       const config = getSupportingPhotoConfig(fieldKey);
-      const slotsWithPhoto = slots.filter((slot) => slot.file || slot.path);
+      const slotsWithPhoto = slots.filter(
+        (slot) => slot.path || slot.uploading || slot.uploadError,
+      );
       if (slotsWithPhoto.length > MAX_SUPPORTING_PHOTOS_PER_FIELD) {
         setError(
           `You can add at most ${MAX_SUPPORTING_PHOTOS_PER_FIELD} supporting photos for ${config?.label ?? "one question"}.`,
@@ -650,7 +1059,33 @@ export function NewRequestForm({
         return;
       }
 
-      if (!hasNewYoungPhoto && !existingYoungPhotoPath) {
+    }
+
+    try {
+      retryFailedUploads();
+      await waitForUploads();
+
+      const storedYoungPath = youngAssetRef.current.path;
+      const storedCurrentPath = currentAssetRef.current.path;
+      const storedAudioPath = journeyInputMode === "audio" ? audioAssetRef.current.path : "";
+      const uploadProblem =
+        youngAssetRef.current.error ||
+        currentAssetRef.current.error ||
+        (journeyInputMode === "audio" ? audioAssetRef.current.error : "") ||
+        extraSlotsRef.current.find((slot) => slot.uploadError)?.uploadError ||
+        Object.values(supportingSlotsRef.current)
+          .flat()
+          .find((slot) => slot.uploadError)?.uploadError ||
+        "";
+
+      if (uploadProblem) {
+        setError(uploadProblem);
+        setIsSubmitting(false);
+        setSubmitIntent(null);
+        return;
+      }
+
+      if (intent === "final" && !storedYoungPath) {
         setError("Please upload a younger photo.");
         setIsSubmitting(false);
         setSubmitIntent(null);
@@ -658,7 +1093,7 @@ export function NewRequestForm({
         return;
       }
 
-      if (!hasNewCurrentPhoto && !existingCurrentPhotoPath) {
+      if (intent === "final" && !storedCurrentPath) {
         setError("Please upload a current photo.");
         setIsSubmitting(false);
         setSubmitIntent(null);
@@ -666,49 +1101,18 @@ export function NewRequestForm({
         return;
       }
 
-    }
-
-    try {
-      const youngPhotoPath = hasNewYoungPhoto
-        ? await uploadReferenceAsset(youngPhoto, "young-photo")
-        : existingYoungPhotoPath;
-      const currentPhotoPath = hasNewCurrentPhoto
-        ? await uploadReferenceAsset(currentPhoto, "current-photo")
-        : existingCurrentPhotoPath;
-      const journeyAudioPath =
-        journeyInputMode === "audio"
-          ? hasNewJourneyAudio
-            ? await uploadReferenceAsset(journeyAudio, "journey-audio")
-            : existingJourneyAudioPath
-          : "";
-
       const resolvedAdditionalReferencePhotos: AdditionalReferencePhoto[] = [];
-      for (const slot of extraReferenceSlots) {
-        if (!slot.file && !slot.path) {
-          continue;
-        }
-        let storagePath = slot.path;
-        if (slot.file) {
-          storagePath = await uploadReferenceAsset(slot.file, "reference-extra");
-        }
-        const age = String(slot.age).trim();
-        if (storagePath && age) {
-          resolvedAdditionalReferencePhotos.push({ path: storagePath, age });
+      for (const slot of extraSlotsRef.current) {
+        if (slot.path && slot.age.trim()) {
+          resolvedAdditionalReferencePhotos.push({ path: slot.path, age: slot.age.trim() });
         }
       }
 
       const resolvedSupportingPhotos: SupportingPhoto[] = [];
-      for (const [fieldKey, slots] of Object.entries(supportingPhotoSlots)) {
+      for (const [fieldKey, slots] of Object.entries(supportingSlotsRef.current)) {
         for (const slot of slots) {
-          if (!slot.file && !slot.path) {
-            continue;
-          }
-          let storagePath = slot.path;
-          if (slot.file) {
-            storagePath = await uploadReferenceAsset(slot.file, `supporting-${fieldKey}`);
-          }
-          if (storagePath) {
-            resolvedSupportingPhotos.push({ fieldKey, path: storagePath });
+          if (slot.path) {
+            resolvedSupportingPhotos.push({ fieldKey, path: slot.path });
           }
         }
       }
@@ -734,50 +1138,70 @@ export function NewRequestForm({
         "asset_paths_json",
         JSON.stringify(
           [
-            youngPhotoPath,
-            currentPhotoPath,
+            storedYoungPath,
+            storedCurrentPath,
             ...resolvedAdditionalReferencePhotos.map((p) => p.path),
             ...resolvedSupportingPhotos.map((p) => p.path),
-            journeyAudioPath,
+            storedAudioPath,
           ].filter(Boolean),
         ),
       );
 
       if (requestId) {
         formData.set("request_id", requestId);
+      } else {
+        formData.set("client_request_id", clientRequestId);
       }
 
-      if (youngPhotoPath) {
-        formData.set("young_photo_path", youngPhotoPath);
+      if (storedYoungPath) {
+        formData.set("young_photo_path", storedYoungPath);
       } else {
         formData.delete("young_photo_path");
       }
 
-      if (currentPhotoPath) {
-        formData.set("current_photo_path", currentPhotoPath);
+      if (storedCurrentPath) {
+        formData.set("current_photo_path", storedCurrentPath);
       } else {
         formData.delete("current_photo_path");
       }
 
-      if (journeyAudioPath) {
-        formData.set("journey_audio_path", journeyAudioPath);
+      if (storedAudioPath) {
+        formData.set("journey_audio_path", storedAudioPath);
       } else {
         formData.delete("journey_audio_path");
       }
 
-      const result =
-        intent === "draft"
-          ? await saveRequestDraftAction(formData)
-          : await submitRequestAction(formData);
+      const save = () =>
+        intent === "draft" ? saveRequestDraftAction(formData) : submitRequestAction(formData);
+      let result: Awaited<ReturnType<typeof save>> | null = null;
+      for (const delay of SAVE_RETRY_DELAYS_MS) {
+        if (delay) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+        try {
+          result = await save();
+          break;
+        } catch (saveError) {
+          if (!isConnectionError(saveError) || delay === SAVE_RETRY_DELAYS_MS.at(-1)) {
+            throw saveError;
+          }
+        }
+      }
+      if (!result) {
+        throw new Error("Failed to save the request.");
+      }
+      clearFormSnapshot(snapshotKey);
       setIsSubmitting(false);
       setSubmitIntent(null);
       router.push(result.redirectTo);
       router.refresh();
     } catch (submissionError) {
+      const message =
+        submissionError instanceof Error ? submissionError.message : "Failed to save the request.";
       setError(
-        submissionError instanceof Error
-          ? submissionError.message
-          : "Failed to save the request.",
+        isConnectionError(submissionError)
+          ? "The connection dropped and the request was not saved yet. Everything is still on this page, including your photos. Tap Save again when you have signal."
+          : message,
       );
       setIsSubmitting(false);
       setSubmitIntent(null);
@@ -845,7 +1269,13 @@ export function NewRequestForm({
                       ) : null}
                     </div>
                     <div className="min-w-0">
-                      {slot.path && !slot.file ? (
+                      {slot.uploading ? (
+                        <p className="mb-1 text-xs text-muted-foreground">Uploading image…</p>
+                      ) : null}
+                      {slot.uploadError ? (
+                        <p className="mb-1 text-xs text-destructive">{slot.uploadError}</p>
+                      ) : null}
+                      {slot.path && !slot.uploading ? (
                         <p className="mb-1 text-xs text-muted-foreground">
                           Image saved. Choose a new file only to replace it.
                         </p>
@@ -889,6 +1319,14 @@ export function NewRequestForm({
       noValidate
       className="space-y-6"
     >
+      {wasRestored ? (
+        <Alert>
+          <AlertCircleIcon />
+          <AlertDescription>
+            Your unsaved answers and uploaded photos were restored on this device.
+          </AlertDescription>
+        </Alert>
+      ) : null}
       <input type="hidden" name="request_id" value={requestId ?? ""} />
       <input type="hidden" name="existing_young_photo_path" value={initialYoungPhotoPath} />
       <input type="hidden" name="existing_current_photo_path" value={initialCurrentPhotoPath} />
@@ -1118,7 +1556,21 @@ export function NewRequestForm({
                   it.
                 </p>
               ) : null}
-              <Input id="journey_audio" name="journey_audio" type="file" accept="audio/*" />
+              <Input
+                id="journey_audio"
+                type="file"
+                accept="audio/*"
+                onChange={handleJourneyAudioChange}
+              />
+              {audioUploading ? (
+                <p className="text-sm text-muted-foreground">Uploading audio…</p>
+              ) : null}
+              {audioUploadError ? (
+                <p className="text-sm text-destructive">{audioUploadError}</p>
+              ) : null}
+              {journeyAudioPath && !audioUploading && !audioUploadError ? (
+                <p className="text-sm text-muted-foreground">Audio saved.</p>
+              ) : null}
             </div>
           ) : (
             <div className="space-y-2">
@@ -1186,12 +1638,19 @@ export function NewRequestForm({
               ) : null}
               <Input
                 id="young_photo"
-                name="young_photo"
                 type="file"
                 accept="image/*"
-                required
                 onChange={handleYoungPhotoChange}
               />
+              {youngUploading ? (
+                <p className="text-sm text-muted-foreground">Uploading photo…</p>
+              ) : null}
+              {youngUploadError ? (
+                <p className="text-sm text-destructive">{youngUploadError}</p>
+              ) : null}
+              {youngPhotoPath && !youngUploading && !youngUploadError ? (
+                <p className="text-sm text-muted-foreground">Photo saved.</p>
+              ) : null}
               {youngPhotoPreviewUrl ? (
                 <div className="flex items-center gap-3 rounded-sm border p-3">
                   <img
@@ -1226,12 +1685,19 @@ export function NewRequestForm({
               ) : null}
               <Input
                 id="current_photo"
-                name="current_photo"
                 type="file"
                 accept="image/*"
-                required
                 onChange={handleCurrentPhotoChange}
               />
+              {currentUploading ? (
+                <p className="text-sm text-muted-foreground">Uploading photo…</p>
+              ) : null}
+              {currentUploadError ? (
+                <p className="text-sm text-destructive">{currentUploadError}</p>
+              ) : null}
+              {currentPhotoPath && !currentUploading && !currentUploadError ? (
+                <p className="text-sm text-muted-foreground">Photo saved.</p>
+              ) : null}
               {currentPhotoPreviewUrl ? (
                 <div className="flex items-center gap-3 rounded-sm border p-3">
                   <img
@@ -1312,7 +1778,13 @@ export function NewRequestForm({
                       </div>
                       <div className="space-y-2">
                         <Label htmlFor={`extra_ref_file_${slot.id}`}>Photo *</Label>
-                        {slot.path && !slot.file ? (
+                        {slot.uploading ? (
+                          <p className="text-sm text-muted-foreground">Uploading photo…</p>
+                        ) : null}
+                        {slot.uploadError ? (
+                          <p className="text-sm text-destructive">{slot.uploadError}</p>
+                        ) : null}
+                        {slot.path && !slot.uploading ? (
                           <p className="text-sm text-muted-foreground">
                             A photo is already saved for this slot. Choose a new file only to replace
                             it.
