@@ -542,7 +542,10 @@ export default async function AdminRequestDetailPage({
               </Card>
             ) : null}
 
-            <JsonCopyPanel data={enrichedFormData} />
+            <JsonCopyPanel
+              data={enrichedFormData}
+              downloadUrl={`/api/admin/requests/${request.id}/package`}
+            />
 
             <Card>
               <CardHeader>
