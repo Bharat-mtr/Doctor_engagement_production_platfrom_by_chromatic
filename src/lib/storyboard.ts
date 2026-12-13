@@ -48,8 +48,10 @@ const MAX_CAPTION_LENGTH = 500;
 
 export type StoryboardKind = "slides" | "pdf" | "video";
 
-/** 100 MB — matches the `storyboards` bucket file_size_limit. */
-export const STORYBOARD_VIDEO_MAX_BYTES = 100 * 1024 * 1024;
+/** Upload limit for storyboard and final videos, in MB. Matches the `storyboards` and `videos` bucket file_size_limit. */
+export const VIDEO_UPLOAD_MAX_MB = 150;
+export const STORYBOARD_VIDEO_MAX_BYTES = VIDEO_UPLOAD_MAX_MB * 1024 * 1024;
+export const FINAL_VIDEO_MAX_BYTES = VIDEO_UPLOAD_MAX_MB * 1024 * 1024;
 
 export const STORYBOARD_VIDEO_EXTENSIONS = [".mp4", ".mov", ".m4v", ".webm"] as const;
 

@@ -6,7 +6,12 @@ import { UploadIcon, AlertCircleIcon } from "lucide-react";
 
 import { uploadStoryboardAction, uploadVideoAction } from "@/lib/actions";
 import { createClient } from "@/lib/supabase/client";
-import { isStoryboardVideoPath, STORYBOARD_VIDEO_MAX_BYTES } from "@/lib/storyboard";
+import {
+  FINAL_VIDEO_MAX_BYTES,
+  isStoryboardVideoPath,
+  STORYBOARD_VIDEO_MAX_BYTES,
+  VIDEO_UPLOAD_MAX_MB,
+} from "@/lib/storyboard";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -74,7 +79,7 @@ export function AdminUploadForms({ requestId }: { requestId: string }) {
           </CardTitle>
           <CardDescription>
             Upload a ZIP of slide images (one per shot), a PDF, or a storyboard video (up to
-            100 MB).
+            {VIDEO_UPLOAD_MAX_MB} MB).
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -98,7 +103,7 @@ export function AdminUploadForms({ requestId }: { requestId: string }) {
               }
               if (isVideo && file.size > STORYBOARD_VIDEO_MAX_BYTES) {
                 setStoryboardError(
-                  `Storyboard video is ${(file.size / 1024 / 1024).toFixed(1)} MB. The limit is 100 MB.`,
+                  `Storyboard video is ${(file.size / 1024 / 1024).toFixed(1)} MB. The limit is ${VIDEO_UPLOAD_MAX_MB} MB.`,
                 );
                 return;
               }
@@ -155,7 +160,9 @@ export function AdminUploadForms({ requestId }: { requestId: string }) {
           <CardTitle className="flex items-center gap-2 text-base">
             <UploadIcon className="size-4" /> Upload Video
           </CardTitle>
-          <CardDescription>Upload the final produced video.</CardDescription>
+          <CardDescription>
+            Upload the final produced video (up to {VIDEO_UPLOAD_MAX_MB} MB).
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <form
@@ -166,6 +173,12 @@ export function AdminUploadForms({ requestId }: { requestId: string }) {
               const file = input.files?.[0];
               if (!file) {
                 setVideoError("Please select a video file.");
+                return;
+              }
+              if (file.size > FINAL_VIDEO_MAX_BYTES) {
+                setVideoError(
+                  `Video is ${(file.size / 1024 / 1024).toFixed(1)} MB. The limit is ${VIDEO_UPLOAD_MAX_MB} MB.`,
+                );
                 return;
               }
               startVideo(async () => {
