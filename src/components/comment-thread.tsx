@@ -1,9 +1,10 @@
 import { ReactNode } from "react";
-import { addCommentAction } from "@/lib/actions";
-import { SubmitButton } from "@/components/submit-button";
+import { CommentComposer } from "@/components/comment-composer";
+import { RevisionPackButtons } from "@/components/revision-pack-buttons";
 import { Separator } from "@/components/ui/separator";
-import { Textarea } from "@/components/ui/textarea";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { isRevisionComment } from "@/lib/revision-pack";
+import { formatTimestamp, FeedbackAttachment } from "@/lib/storyboard";
 
 interface CommentItem {
   id: string;
@@ -14,6 +15,10 @@ interface CommentItem {
     full_name: string | null;
     email: string | null;
   } | null;
+  /** Images attached to storyboard feedback, with viewable URLs. */
+  attachments?: (FeedbackAttachment & { url: string | null })[];
+  /** Structured copy of a revision request (set on newer revision comments). */
+  feedback?: unknown;
 }
 
 interface CommentThreadProps {
@@ -21,6 +26,8 @@ interface CommentThreadProps {
   comments: CommentItem[];
   canComment?: boolean;
   actions?: ReactNode;
+  /** Admins: show "Download revision pack" / "Copy JSON" on revision comments. */
+  showRevisionDownloads?: boolean;
 }
 
 function getInitials(name: string | null | undefined, email: string | null | undefined) {
@@ -40,10 +47,10 @@ export function CommentThread({
   comments,
   canComment = false,
   actions,
+  showRevisionDownloads = false,
 }: CommentThreadProps) {
   return (
     <section className="space-y-4">
-      <h2 className="text-sm font-medium">Comments</h2>
       {comments.length === 0 ? (
         <p className="text-sm text-muted-foreground">No comments yet.</p>
       ) : (
@@ -64,7 +71,57 @@ export function CommentThread({
                     {new Date(comment.created_at).toLocaleString()}
                   </span>
                 </div>
-                <p className="text-sm text-muted-foreground">{comment.comment}</p>
+                <p className="whitespace-pre-wrap text-sm text-muted-foreground">{comment.comment}</p>
+                {comment.attachments?.length ? (
+                  <ul className="grid gap-2 pt-1 sm:grid-cols-2">
+                    {comment.attachments.map((attachment, index) => (
+                      <li
+                        key={`${attachment.path}-${index}`}
+                        className="flex gap-3 rounded-sm border bg-muted/20 p-2"
+                      >
+                        {attachment.url ? (
+                          <a
+                            href={attachment.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="block h-20 w-20 shrink-0 overflow-hidden rounded-sm border bg-muted"
+                            title="Open full image"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={attachment.url} alt={attachment.caption} className="h-full w-full object-cover" />
+                          </a>
+                        ) : (
+                          <div className="h-20 w-20 shrink-0 rounded-sm border bg-muted" />
+                        )}
+                        <div className="min-w-0 space-y-0.5 text-xs">
+                          <p className="font-medium text-muted-foreground">
+                            {typeof attachment.timestamp === "number"
+                              ? `At ${formatTimestamp(attachment.timestamp)}`
+                              : "Overall photo"}
+                          </p>
+                          <p className="text-foreground">{attachment.caption}</p>
+                          {attachment.usage ? (
+                            <p className="text-muted-foreground">Use: {attachment.usage}</p>
+                          ) : null}
+                          {attachment.url ? (
+                            <a
+                              href={attachment.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              download
+                              className="inline-block pt-0.5 text-primary underline-offset-2 hover:underline"
+                            >
+                              Open / download
+                            </a>
+                          ) : null}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {showRevisionDownloads && isRevisionComment(comment) ? (
+                  <RevisionPackButtons requestId={requestId} commentId={comment.id} />
+                ) : null}
               </div>
             </div>
           ))}
@@ -74,18 +131,7 @@ export function CommentThread({
       {canComment ? (
         <>
           <Separator />
-          <form action={addCommentAction} className="space-y-3">
-            <input type="hidden" name="request_id" value={requestId} />
-            <Textarea
-              name="comment"
-              required
-              rows={3}
-              placeholder="Write your feedback or requested changes..."
-            />
-            <SubmitButton type="submit" size="sm">
-              Post Comment
-            </SubmitButton>
-          </form>
+          <CommentComposer requestId={requestId} />
         </>
       ) : null}
 

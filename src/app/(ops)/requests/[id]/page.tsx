@@ -8,11 +8,9 @@ import { DoctorReviewLinkPanel } from "@/components/doctor-review-link-panel";
 import { DoctorStoryboardReviewLinkPanel } from "@/components/doctor-storyboard-review-link-panel";
 import { HeaderActions } from "@/components/header-actions";
 import { PhotoLightbox } from "@/components/photo-lightbox";
-import { PdfViewer } from "@/components/pdf-viewer";
 import { RequestRealtimeRefresh } from "@/components/request-realtime-refresh";
 import { ReviewProvider } from "@/components/review-context";
-import { StoryboardReviewPanel } from "@/components/storyboard-review-panel";
-import { StoryboardSlideGallery } from "@/components/storyboard-slide-gallery";
+import { StoryboardViewer } from "@/components/storyboard-viewer";
 import { StatusBadge } from "@/components/status-badge";
 import { VideoPlayer } from "@/components/video-player";
 import { Button } from "@/components/ui/button";
@@ -37,9 +35,10 @@ import {
   groupSupportingPhotosByField,
   parseSupportingPhotos,
 } from "@/lib/supporting-photos";
-import { StoryboardSlideWithUrl } from "@/lib/storyboard";
+import { getStoryboardKind, StoryboardSlideWithUrl } from "@/lib/storyboard";
 import { requestSubmittedDetailRow } from "@/lib/request-submitted-at";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { withSignedCommentAttachments } from "@/lib/feedback-attachments";
 import { createClient } from "@/lib/supabase/server";
 import {
   DoctorReviewSessionRow,
@@ -102,6 +101,7 @@ export default async function OpsRequestDetailPage({
 
   const latestStoryboard = storyboards?.[0] ?? null;
   const hasSlideMetadata = (latestStoryboard?.slides?.length ?? 0) > 0;
+  const latestStoryboardKind = latestStoryboard ? getStoryboardKind(latestStoryboard) : null;
   const latestStoryboardSlides: StoryboardSlideWithUrl[] = [];
   for (const slide of [...(latestStoryboard?.slides ?? [])].sort((a, b) => a.order - b.order)) {
     const { data } = await supabase.storage
@@ -124,9 +124,9 @@ export default async function OpsRequestDetailPage({
       ).data?.signedUrl ?? null
     : (latestStoryboard?.pdf_url ?? null);
 
-  const { data: comments } = await supabase
+  const { data: rawComments } = await supabase
     .from("storyboard_comments")
-    .select("id,comment,created_at,user_id,profiles!inner(full_name,email)")
+    .select("*,profiles!inner(full_name,email)")
     .eq("request_id", id)
     .order("created_at", { ascending: true })
     .returns<
@@ -134,6 +134,7 @@ export default async function OpsRequestDetailPage({
         profiles: { full_name: string | null; email: string | null };
       })[]
     >();
+  const comments = await withSignedCommentAttachments(rawComments ?? []);
 
   const { data: video } = await supabase
     .from("videos")
@@ -216,6 +217,11 @@ export default async function OpsRequestDetailPage({
   const hasSlideStoryboard = hasSlideMetadata;
   const isInReview = request.status === "storyboard_review";
   const isSlideReview = isInReview && hasSlideStoryboard && hasRenderableSlides;
+  const reviewMode: "slides" | "video" | "comments" = isSlideReview
+    ? "slides"
+    : latestStoryboardKind === "video" && latestStoryboardUrl
+      ? "video"
+      : "comments";
   const isDraft = request.status === "draft";
   const intakeRow = requestSubmittedDetailRow(request);
 
@@ -259,7 +265,7 @@ export default async function OpsRequestDetailPage({
                 <HeaderActions
                   requestId={request.id}
                   canRequestRevision={canRequestRevision}
-                  isSlideReview={isSlideReview}
+                  reviewMode={reviewMode}
                   commentCount={(comments ?? []).length}
                   revisionCount={request.storyboard_revision_count}
                   maxRevisions={request.max_storyboard_revisions}
@@ -328,26 +334,31 @@ export default async function OpsRequestDetailPage({
                     </span>
                   </CardHeader>
                   <CardContent className="space-y-4">
-                    {hasSlideStoryboard ? (
-                      hasRenderableSlides ? (
-                        isInReview ? (
-                          <StoryboardReviewPanel slides={latestStoryboardSlides} />
-                        ) : (
-                          <StoryboardSlideGallery slides={latestStoryboardSlides} />
-                        )
-                      ) : (
-                        <p className="text-sm text-muted-foreground">
-                          Storyboard slides could not be loaded right now.
-                        </p>
-                      )
-                    ) : latestStoryboardUrl ? (
-                      <PdfViewer url={latestStoryboardUrl} />
+                    {latestStoryboardKind ? (
+                      <StoryboardViewer
+                        kind={latestStoryboardKind}
+                        slides={latestStoryboardSlides}
+                        url={latestStoryboardUrl}
+                        mode={isInReview ? "review" : "view"}
+                        feedbackDraftKey={`ops:${request.id}:v${latestStoryboard.version}`}
+                      />
                     ) : null}
                     {!canRequestRevision && isInReview && (
                       <p className="text-sm text-destructive">
                         Revision limit reached. Only approval is available at this stage.
                       </p>
                     )}
+                    {isInReview && reviewMode !== "comments" ? (
+                      <HeaderActions
+                        placement="bottom"
+                        requestId={request.id}
+                        canRequestRevision={canRequestRevision}
+                        reviewMode={reviewMode}
+                        commentCount={(comments ?? []).length}
+                        revisionCount={request.storyboard_revision_count}
+                        maxRevisions={request.max_storyboard_revisions}
+                      />
+                    ) : null}
                   </CardContent>
                 </Card>
               ) : (

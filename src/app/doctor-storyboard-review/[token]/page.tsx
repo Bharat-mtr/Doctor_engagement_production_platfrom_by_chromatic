@@ -1,5 +1,6 @@
-import { DoctorStoryboardFeedbackInput } from "@/components/doctor-storyboard-feedback-input";
-import { PdfViewer } from "@/components/pdf-viewer";
+import { DoctorApproveWarning } from "@/components/doctor-approve-warning";
+import { StoryboardViewer } from "@/components/storyboard-viewer";
+import { ClearFeedbackDraft } from "@/components/video-storyboard-feedback";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   Card,
@@ -20,7 +21,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import {
   DoctorStoryboardReviewSessionRow,
 } from "@/lib/types";
-import { StoryboardSlideWithUrl } from "@/lib/storyboard";
+import { getStoryboardKind, StoryboardSlideWithUrl } from "@/lib/storyboard";
 
 export const runtime = "nodejs";
 
@@ -113,19 +114,28 @@ export default async function DoctorStoryboardReviewPage({
               <AlertDescription>{statusMessage}</AlertDescription>
             </Alert>
           ) : null}
+          {statusMessage && session ? <ClearFeedbackDraft draftKey={`doctor:${session.id}`} /> : null}
 
           {!statusMessage && session ? (
             <form action={submitDoctorStoryboardReviewAction} className="space-y-6">
               <input type="hidden" name="token" value={token} />
 
-              {signedSlides.length > 0 ? (
-                <DoctorStoryboardFeedbackInput slides={signedSlides} />
-              ) : storyboardUrl ? (
+              {signedSlides.length > 0 || storyboardUrl ? (
                 <div className="space-y-3">
                   <p className="text-sm font-medium">
                     Storyboard v{session.storyboard_version}
                   </p>
-                  <PdfViewer url={storyboardUrl} />
+                  <StoryboardViewer
+                    kind={getStoryboardKind({
+                      slides: session.storyboard_slides,
+                      storage_path: session.storyboard_storage_path,
+                    })}
+                    slides={signedSlides}
+                    url={storyboardUrl}
+                    mode="doctor-review"
+                    feedbackDraftKey={`doctor:${session.id}`}
+                    doctorToken={token}
+                  />
                 </div>
               ) : (
                 <Alert variant="destructive">
@@ -147,15 +157,16 @@ export default async function DoctorStoryboardReviewPage({
                     Request changes
                   </label>
                 </div>
+                <DoctorApproveWarning />
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="overall_comment">Overall Feedback</Label>
+                <Label htmlFor="overall_comment">Overall Feedback (optional)</Label>
                 <Textarea
                   id="overall_comment"
                   name="overall_comment"
                   rows={4}
-                  placeholder="Add any overall comments for the team. If you are requesting changes, mention the main adjustments here."
+                  placeholder="Optional. Any general notes for the team about the whole storyboard."
                 />
               </div>
 

@@ -1,4 +1,11 @@
-import { StoryboardRevisionSelection, StoryboardSlide } from "@/lib/storyboard";
+import {
+  areSelectionsValidForStoryboard,
+  getSelectionHeading,
+  parseStoryboardSelectionsJson,
+  sortStoryboardSelections,
+  StoryboardRevisionSelection,
+  StoryboardSlide,
+} from "@/lib/storyboard";
 import {
   DoctorStoryboardReviewSessionRow,
 } from "@/lib/types";
@@ -22,63 +29,21 @@ export {
 };
 
 export function parseStoryboardReviewSelections(rawValue: string) {
-  if (!rawValue) {
-    return [];
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawValue);
-  } catch {
-    throw new Error("Invalid storyboard review payload.");
-  }
-
-  if (!Array.isArray(parsed)) {
-    throw new Error("Invalid storyboard review payload.");
-  }
-
-  const selections: StoryboardRevisionSelection[] = [];
-  for (const item of parsed) {
-    if (!item || typeof item !== "object") {
-      throw new Error("Invalid storyboard review payload.");
-    }
-
-    const maybeOrder = "order" in item ? item.order : undefined;
-    const maybeComment = "comment" in item ? item.comment : undefined;
-
-    if (
-      typeof maybeOrder !== "number" ||
-      !Number.isInteger(maybeOrder) ||
-      maybeOrder <= 0 ||
-      typeof maybeComment !== "string"
-    ) {
-      throw new Error("Invalid storyboard review payload.");
-    }
-
-    const comment = maybeComment.trim();
-    if (comment) {
-      selections.push({
-        order: maybeOrder,
-        comment,
-      });
-    }
-  }
-
-  return selections;
+  return parseStoryboardSelectionsJson(rawValue);
 }
 
-export function validateStoryboardSelectionsAgainstSlides(
+export function validateStoryboardSelectionsAgainstStoryboard(
   selections: StoryboardRevisionSelection[],
-  slides: StoryboardSlide[] | null,
+  storyboard: { slides: StoryboardSlide[] | null; storage_path: string | null },
 ) {
-  const validOrders = new Set((slides ?? []).map((slide) => slide.order));
-  return selections.every((selection) => validOrders.has(selection.order));
+  return areSelectionsValidForStoryboard(selections, storyboard);
 }
 
 export function buildDoctorStoryboardReviewSummary(
   decision: "approve" | "changes_requested",
   overallComment: string,
   selections: StoryboardRevisionSelection[],
+  overallImageCount = 0,
 ) {
   const lines: string[] = [];
 
@@ -94,10 +59,20 @@ export function buildDoctorStoryboardReviewSummary(
   }
 
   if (selections.length > 0) {
-    lines.push("", "Shot-specific feedback:", "");
-    for (const selection of selections.sort((a, b) => a.order - b.order)) {
-      lines.push(`Shot ${selection.order}`, selection.comment, "");
+    const isTimed = selections.some((selection) => typeof selection.timestamp === "number");
+    lines.push("", isTimed ? "Timestamped feedback:" : "Shot-specific feedback:", "");
+    for (const selection of sortStoryboardSelections(selections)) {
+      lines.push(getSelectionHeading(selection), selection.comment);
+      const imageCount = selection.attachments?.length ?? 0;
+      if (imageCount > 0) {
+        lines.push(`(${imageCount} image${imageCount === 1 ? "" : "s"} attached)`);
+      }
+      lines.push("");
     }
+  }
+
+  if (overallImageCount > 0) {
+    lines.push(`(${overallImageCount} overall image${overallImageCount === 1 ? "" : "s"} attached)`);
   }
 
   return lines.join("\n").trim();
@@ -106,11 +81,12 @@ export function buildDoctorStoryboardReviewSummary(
 export function countDoctorStoryboardReviewFeedback(
   session: Pick<
     DoctorStoryboardReviewSessionRow,
-    "submitted_comment" | "submitted_selections"
+    "submitted_comment" | "submitted_selections" | "submitted_attachments"
   >,
 ) {
   return (
     (session.submitted_comment?.trim() ? 1 : 0) +
-    (session.submitted_selections?.filter((selection) => selection.comment.trim()).length ?? 0)
+    (session.submitted_selections?.filter((selection) => selection.comment.trim()).length ?? 0) +
+    (session.submitted_attachments?.length ?? 0)
   );
 }

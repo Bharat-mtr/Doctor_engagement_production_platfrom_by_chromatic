@@ -91,6 +91,12 @@ async function AdminRequestsTable({
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <StatusBadge status={request.status} />
+              {typeof request.form_data?.video_duration === "string" &&
+              request.form_data.video_duration ? (
+                <span className="rounded-sm border px-1.5 py-0.5 text-xs text-muted-foreground">
+                  {request.form_data.video_duration}
+                </span>
+              ) : null}
               <span className="text-xs text-muted-foreground">
                 {request.video_downloaded_at
                   ? `Downloaded ${new Date(request.video_downloaded_at).toLocaleDateString()}`
@@ -122,7 +128,15 @@ async function AdminRequestsTable({
           <TableBody>
             {(requests ?? []).map((request) => (
               <TableRow key={request.id}>
-                <TableCell className="pl-4 font-medium md:pl-6">{request.doctor_name}</TableCell>
+                <TableCell className="pl-4 font-medium md:pl-6">
+                  {request.doctor_name}
+                  {typeof request.form_data?.video_duration === "string" &&
+                  request.form_data.video_duration ? (
+                    <span className="block text-xs font-normal text-muted-foreground">
+                      {request.form_data.video_duration} video
+                    </span>
+                  ) : null}
+                </TableCell>
                 <TableCell className="text-muted-foreground">
                   {request.companies?.name ?? "-"}
                 </TableCell>

@@ -5,6 +5,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
 import { REQUEST_FORM_FIELDS } from "@/config/request-form";
+import { isVideoDuration } from "@/config/video-duration";
 import {
   MAX_ADDITIONAL_REFERENCE_PHOTOS,
   normalizeAdditionalReferencePhotosInput,
@@ -13,9 +14,17 @@ import { REQUEST_STATUSES } from "@/lib/constants";
 import { notifyAdminsForRequest, sendPushNotifications } from "@/lib/push-notifications";
 import { parseSupportingPhotos } from "@/lib/supporting-photos";
 import {
+  areSelectionsValidForStoryboard,
   buildStoryboardRevisionSummary,
+  isStoryboardVideoPath,
+  parseStoryboardSelectionsJson,
   StoryboardRevisionSelection,
   StoryboardSlide,
+  FeedbackAttachment,
+  parseOverallAttachmentsJson,
+  collectFeedbackAttachments,
+  areAttachmentPathsAllowed,
+  StoredRevisionFeedback,
 } from "@/lib/storyboard";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
@@ -48,6 +57,15 @@ function getStoryboardContentType(fileName: string) {
       return "image/webp";
     case ".zip":
       return "application/zip";
+    case ".pdf":
+      return "application/pdf";
+    case ".mp4":
+    case ".m4v":
+      return "video/mp4";
+    case ".mov":
+      return "video/quicktime";
+    case ".webm":
+      return "video/webm";
     default:
       return "application/octet-stream";
   }
@@ -119,54 +137,6 @@ async function extractStoryboardSlidesFromArchive(
   }
 
   return slides;
-}
-
-function parseStoryboardRevisionSelections(rawValue: string) {
-  if (!rawValue) {
-    return [];
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawValue);
-  } catch {
-    throw new Error("Invalid storyboard review payload.");
-  }
-
-  if (!Array.isArray(parsed)) {
-    throw new Error("Invalid storyboard review payload.");
-  }
-
-  const selections: StoryboardRevisionSelection[] = [];
-
-  for (const item of parsed) {
-    if (!item || typeof item !== "object") {
-      throw new Error("Invalid storyboard review payload.");
-    }
-
-    const maybeOrder = "order" in item ? item.order : undefined;
-    const maybeComment = "comment" in item ? item.comment : undefined;
-
-    if (
-      typeof maybeOrder !== "number" ||
-      !Number.isInteger(maybeOrder) ||
-      maybeOrder <= 0 ||
-      typeof maybeComment !== "string"
-    ) {
-      throw new Error("Invalid storyboard review payload.");
-    }
-
-    const comment = maybeComment.trim();
-
-    if (comment.length > 0) {
-      selections.push({
-        order: maybeOrder,
-        comment,
-      });
-    }
-  }
-
-  return selections;
 }
 
 export async function signInAction(formData: FormData) {
@@ -294,6 +264,10 @@ function validateFinalRequestSubmission(formData: FormData, data: JsonRecord) {
   }
   if (!ALLOWED_DOCTOR_TYPES.has(doctorType)) {
     return "Please select a valid doctor type.";
+  }
+
+  if (!isVideoDuration(data.video_duration)) {
+    return "Please select the video duration.";
   }
 
   const requiredFields = REQUEST_FORM_FIELDS.filter(
@@ -570,11 +544,23 @@ export async function addCommentAction(formData: FormData) {
   revalidatePath(`/supervisor/requests/${requestId}`);
 }
 
-export async function requestStoryboardRevisionAction(formData: FormData) {
+export type StoryboardDecisionResult = { ok: true } | { ok: false; error: string };
+
+/**
+ * Sends a storyboard back for revision and says whether it worked.
+ * The request is claimed first (status + revision count must still match), so a double tap
+ * or two open tabs can't send the same revision twice.
+ */
+export async function sendStoryboardRevision(
+  formData: FormData,
+): Promise<StoryboardDecisionResult> {
   const requestId = String(formData.get("request_id") ?? "");
   const selectionsJson = String(formData.get("selections_json") ?? "").trim();
+  const overallComment = String(formData.get("overall_comment") ?? "").trim();
+  const overallAttachmentsJson = String(formData.get("overall_attachments_json") ?? "").trim();
+  const feedbackSource = formData.get("feedback_source") === "doctor" ? "doctor" : "ops";
   if (!requestId) {
-    return;
+    return { ok: false, error: "Missing request." };
   }
 
   const supabase = await createClient();
@@ -591,90 +577,153 @@ export async function requestStoryboardRevisionAction(formData: FormData) {
     .eq("id", user.id)
     .single<{ role: string }>();
   if (actorProfile?.role === "supervisor") {
-    return;
+    return { ok: false, error: "Supervisors can't request revisions." };
   }
 
   const { data: request } = await supabase
     .from("requests")
-    .select("status,doctor_name,storyboard_revision_count,max_storyboard_revisions")
+    .select("status,doctor_name,company_id,storyboard_revision_count,max_storyboard_revisions")
     .eq("id", requestId)
     .maybeSingle<{
       status: RequestStatus;
       doctor_name: string;
+      company_id: string;
       storyboard_revision_count: number;
       max_storyboard_revisions: number;
     }>();
 
-  if (!request || request.status !== "storyboard_review") {
-    return;
+  if (!request) {
+    return { ok: false, error: "Request not found." };
+  }
+  if (request.status !== "storyboard_review") {
+    return {
+      ok: false,
+      error: "This storyboard is no longer waiting for review (it was already sent back or approved).",
+    };
   }
 
   let selections: StoryboardRevisionSelection[] = [];
+  let overallAttachments: FeedbackAttachment[] = [];
   try {
-    selections = parseStoryboardRevisionSelections(selectionsJson);
+    selections = parseStoryboardSelectionsJson(selectionsJson);
+    overallAttachments = parseOverallAttachmentsJson(overallAttachmentsJson);
   } catch (error) {
-    console.error(error instanceof Error ? error.message : "Invalid storyboard review payload.");
-    return;
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : "The feedback couldn't be read.",
+    };
   }
   const hasStructuredSelections = selections.length > 0;
-
-  if (selectionsJson && !hasStructuredSelections) {
-    return;
+  const attachments = collectFeedbackAttachments(selections, overallAttachments);
+  if (!areAttachmentPathsAllowed(attachments, request.company_id)) {
+    return { ok: false, error: "Some photos couldn't be attached. Please re-add them." };
   }
 
-  if (hasStructuredSelections) {
-    const { data: latestStoryboard } = await supabase
-      .from("storyboards")
-      .select("slides")
-      .eq("request_id", requestId)
-      .order("version", { ascending: false })
-      .limit(1)
-      .maybeSingle<{ slides: StoryboardSlide[] | null }>();
+  if (selectionsJson && !hasStructuredSelections) {
+    return { ok: false, error: "The feedback couldn't be read." };
+  }
 
-    const validOrders = new Set((latestStoryboard?.slides ?? []).map((slide) => slide.order));
-    if (
-      validOrders.size === 0 ||
-      selections.some((selection) => !validOrders.has(selection.order))
-    ) {
-      return;
-    }
+  const { data: latestStoryboard } = await supabase
+    .from("storyboards")
+    .select("version,slides,storage_path")
+    .eq("request_id", requestId)
+    .order("version", { ascending: false })
+    .limit(1)
+    .maybeSingle<{ version: number; slides: StoryboardSlide[] | null; storage_path: string | null }>();
+
+  if (
+    hasStructuredSelections &&
+    (!latestStoryboard || !areSelectionsValidForStoryboard(selections, latestStoryboard))
+  ) {
+    return {
+      ok: false,
+      error: "The feedback doesn't match the latest storyboard. Refresh the page and try again.",
+    };
   }
 
   const nextRevisionCount = request.storyboard_revision_count + 1;
   if (nextRevisionCount > request.max_storyboard_revisions) {
-    return;
+    return {
+      ok: false,
+      error: `All ${request.max_storyboard_revisions} revision${request.max_storyboard_revisions === 1 ? "" : "s"} for this request are used up. Only approval is possible now.`,
+    };
   }
 
-  if (hasStructuredSelections) {
-    const comment = buildStoryboardRevisionSummary(selections);
-    if (!comment) {
-      return;
-    }
-
-    const { error: commentError } = await supabase.from("storyboard_comments").insert({
-      request_id: requestId,
-      user_id: user.id,
-      comment,
-    });
-
-    if (commentError) {
-      console.error(commentError.message);
-      return;
-    }
-  }
-
-  const { error } = await supabase
+  // Claim the revision. If another tap or tab got here first, this matches no row.
+  const { data: claimed, error: claimError } = await supabase
     .from("requests")
     .update({
       status: "changes_requested",
       storyboard_revision_count: nextRevisionCount,
     })
     .eq("id", requestId)
-    .eq("status", "storyboard_review");
+    .eq("status", "storyboard_review")
+    .eq("storyboard_revision_count", request.storyboard_revision_count)
+    .select("id")
+    .maybeSingle<{ id: string }>();
 
-  if (error) {
-    console.error(error.message);
-    return;
+  if (claimError) {
+    console.error(claimError.message);
+    return { ok: false, error: "The revision couldn't be sent. Please try again." };
+  }
+  if (!claimed) {
+    return { ok: false, error: "This revision was already sent." };
+  }
+
+  if (hasStructuredSelections || overallComment || overallAttachments.length > 0) {
+    const comment = [
+      feedbackSource === "doctor" ? "From the doctor's review link." : "",
+      hasStructuredSelections ? buildStoryboardRevisionSummary(selections) : "",
+      overallComment ? `Overall feedback:\n${overallComment}` : "",
+      overallAttachments.length > 0
+        ? `(${overallAttachments.length} overall image${overallAttachments.length === 1 ? "" : "s"} attached)`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const feedback: StoredRevisionFeedback = {
+      kind: "storyboard_revision",
+      source: feedbackSource,
+      storyboard_version: latestStoryboard?.version ?? null,
+      revision_number: nextRevisionCount,
+      selections,
+      overall_comment: overallComment,
+      overall_attachments: overallAttachments,
+    };
+    const baseRow = {
+      request_id: requestId,
+      user_id: user.id,
+      comment,
+      // Only sent when there are images, so revisions still work before the attachments column exists.
+      ...(attachments.length > 0 ? { attachments } : {}),
+    };
+
+    let { error: commentError } = await supabase
+      .from("storyboard_comments")
+      .insert({ ...baseRow, feedback });
+    if (commentError && /feedback/i.test(commentError.message)) {
+      // The `feedback` column isn't there yet (SQL not run): save the comment without it.
+      ({ error: commentError } = await supabase.from("storyboard_comments").insert(baseRow));
+    }
+
+    if (commentError) {
+      console.error(commentError.message);
+      // Undo the claim so the feedback isn't lost and the revision isn't used up.
+      await supabase
+        .from("requests")
+        .update({
+          status: "storyboard_review",
+          storyboard_revision_count: request.storyboard_revision_count,
+        })
+        .eq("id", requestId)
+        .eq("status", "changes_requested")
+        .eq("storyboard_revision_count", nextRevisionCount);
+      return {
+        ok: false,
+        error: "The feedback couldn't be saved, so nothing was sent. Please try again.",
+      };
+    }
   }
 
   await notifyAdminsForRequest(requestId, {
@@ -686,12 +735,20 @@ export async function requestStoryboardRevisionAction(formData: FormData) {
   revalidatePath(`/requests/${requestId}`);
   revalidatePath(`/admin/requests/${requestId}`);
   revalidatePath(`/supervisor/requests/${requestId}`);
+  return { ok: true };
 }
 
-export async function approveStoryboardAction(formData: FormData) {
+export async function requestStoryboardRevisionAction(formData: FormData) {
+  await sendStoryboardRevision(formData);
+}
+
+/** Approves the storyboard and says whether it worked. */
+export async function sendStoryboardApproval(
+  formData: FormData,
+): Promise<StoryboardDecisionResult> {
   const requestId = String(formData.get("request_id") ?? "");
   if (!requestId) {
-    return;
+    return { ok: false, error: "Missing request." };
   }
 
   const supabase = await createClient();
@@ -708,7 +765,7 @@ export async function approveStoryboardAction(formData: FormData) {
     .eq("id", user.id)
     .single<{ role: string }>();
   if (approverProfile?.role === "supervisor") {
-    return;
+    return { ok: false, error: "Supervisors can't approve storyboards." };
   }
 
   const { data: approvedRequest } = await supabase
@@ -720,7 +777,10 @@ export async function approveStoryboardAction(formData: FormData) {
     .maybeSingle<{ doctor_name: string }>();
 
   if (!approvedRequest) {
-    return;
+    return {
+      ok: false,
+      error: "This storyboard is no longer waiting for review (it was already sent back or approved).",
+    };
   }
 
   await notifyAdminsForRequest(requestId, {
@@ -732,6 +792,11 @@ export async function approveStoryboardAction(formData: FormData) {
   revalidatePath(`/requests/${requestId}`);
   revalidatePath(`/admin/requests/${requestId}`);
   revalidatePath(`/supervisor/requests/${requestId}`);
+  return { ok: true };
+}
+
+export async function approveStoryboardAction(formData: FormData) {
+  await sendStoryboardApproval(formData);
 }
 
 export async function updateRequestStatusAction(formData: FormData) {
@@ -903,6 +968,15 @@ export async function uploadStoryboardAction(formData: FormData) {
   let filePath = providedPath;
   const uploadName =
     fileName || (file instanceof File ? file.name : providedPath.split("/").pop() ?? "");
+
+  const uploadExtension = getFileExtension(uploadName);
+  if (
+    uploadExtension !== ".zip" &&
+    uploadExtension !== ".pdf" &&
+    !isStoryboardVideoPath(uploadName)
+  ) {
+    return { error: "Storyboard must be a ZIP of slides, a PDF, or a video (MP4, MOV, M4V, WEBM)." };
+  }
 
   let slides: StoryboardSlide[] | null = null;
 

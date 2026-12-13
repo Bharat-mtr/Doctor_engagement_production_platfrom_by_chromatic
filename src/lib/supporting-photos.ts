@@ -6,9 +6,24 @@ export type SupportingPhotoFieldConfig = {
   fieldKey: string;
   label: string;
   description: string;
+  /** Shows a prominent "attach a photo for a better video" prompt above the upload. */
+  highlight?: {
+    title: string;
+    message: string;
+  };
 };
 
 export const SUPPORTING_PHOTO_FIELD_CONFIGS: SupportingPhotoFieldConfig[] = [
+  {
+    fieldKey: "primary_hospital_institution",
+    label: "Hospital / clinic photos",
+    description: "Building front, entrance signage, OPD, department, or team photos.",
+    highlight: {
+      title: "Add a photo of the hospital or clinic",
+      message:
+        "Attaching a photo of the hospital or clinic gives a noticeably better video. Please add at least one if you can.",
+    },
+  },
   {
     fieldKey: "degrees_completed",
     label: "Graduation / degree photos",
@@ -18,6 +33,11 @@ export const SUPPORTING_PHOTO_FIELD_CONFIGS: SupportingPhotoFieldConfig[] = [
     fieldKey: "colleges_universities_attended",
     label: "College / university photos",
     description: "Campus, college-era, or institution photos that help set the scene.",
+    highlight: {
+      title: "Add a photo of the college or university",
+      message:
+        "Attaching a photo of the college or university (campus, main building, gate) gives a noticeably better video. Please add at least one if you can.",
+    },
   },
   {
     fieldKey: "academic_distinctions",
@@ -68,6 +88,11 @@ export const SUPPORTING_PHOTO_FIELD_CONFIGS: SupportingPhotoFieldConfig[] = [
     fieldKey: "clinics_programmes_foundations",
     label: "Clinic / programme photos",
     description: "Clinic photos, inauguration images, camp photos, banners, or team photos.",
+    highlight: {
+      title: "Add a photo of the clinic or programme",
+      message:
+        "Attaching a photo of the clinic, foundation, or programme gives a noticeably better video. Please add at least one if you can.",
+    },
   },
   {
     fieldKey: "personal_journey",

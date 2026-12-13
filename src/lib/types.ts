@@ -1,4 +1,4 @@
-import { StoryboardRevisionSelection, StoryboardSlide } from "@/lib/storyboard";
+import { StoryboardRevisionSelection, StoryboardSlide, FeedbackAttachment } from "@/lib/storyboard";
 
 export type UserRole = "admin" | "ops" | "supervisor";
 
@@ -124,6 +124,8 @@ export interface DoctorStoryboardReviewSessionRow {
   submitted_decision: DoctorStoryboardReviewDecision | null;
   submitted_comment: string | null;
   submitted_selections: StoryboardRevisionSelection[] | null;
+  /** Overall images from the doctor. Missing until supabase/add-storyboard-feedback-images.sql is run. */
+  submitted_attachments?: FeedbackAttachment[] | null;
   submitted_at: string | null;
   created_at: string;
   updated_at: string;

@@ -6,6 +6,15 @@ For each field: **Question** is the label shown in the UI. **Placeholder** is on
 
 ---
 
+## Basic details (not in `REQUEST_FORM_FIELDS`)
+
+| Field key | Question | Options | Notes |
+| --- | --- | --- | --- |
+| `doctor_type` | Doctor Type | KOL, KBL, General | Required on submit. |
+| `video_duration` | Video Duration | 1 minute, 2 minutes | Required on submit. Defined in `src/config/video-duration.ts`; not shown on the doctor review link. |
+
+---
+
 ## Active fields (shown in the form)
 
 | Field key | Question | Placeholder | Examples / guidance |
@@ -53,6 +62,16 @@ These are defined in config but not shown as regular form prompts in the UI.
 | `young_photo_path` | Younger Photo | — | — |
 | `current_photo_path` | Current Photo | — | — |
 | `journey_audio_path` | Journey Audio | — | — |
+
+---
+
+## Photo prompts
+
+Supporting-photo uploads per question are configured in `src/lib/supporting-photos.ts`. Fields with a `highlight` show a prominent "Recommended" prompt until a photo is attached:
+
+- `primary_hospital_institution` — hospital / clinic photo
+- `colleges_universities_attended` — college / university photo
+- `clinics_programmes_foundations` — clinic / programme photo
 
 ---
 

@@ -5,9 +5,8 @@ import { ArrowLeftIcon, EyeIcon, FilmIcon, VideoIcon } from "lucide-react";
 import { REQUEST_FORM_FIELDS } from "@/config/request-form";
 import { CommentThread } from "@/components/comment-thread";
 import { PhotoLightbox } from "@/components/photo-lightbox";
-import { PdfViewer } from "@/components/pdf-viewer";
 import { RequestRealtimeRefresh } from "@/components/request-realtime-refresh";
-import { StoryboardSlideGallery } from "@/components/storyboard-slide-gallery";
+import { StoryboardViewer } from "@/components/storyboard-viewer";
 import { StatusBadge } from "@/components/status-badge";
 import { VideoPlayer } from "@/components/video-player";
 import { Badge } from "@/components/ui/badge";
@@ -28,8 +27,9 @@ import {
   groupSupportingPhotosByField,
   parseSupportingPhotos,
 } from "@/lib/supporting-photos";
-import { StoryboardSlideWithUrl } from "@/lib/storyboard";
+import { getStoryboardKind, StoryboardSlideWithUrl } from "@/lib/storyboard";
 import { requestSubmittedDetailRow } from "@/lib/request-submitted-at";
+import { withSignedCommentAttachments } from "@/lib/feedback-attachments";
 import { createClient } from "@/lib/supabase/server";
 import {
   Profile,
@@ -85,6 +85,7 @@ export default async function SupervisorRequestDetailPage({
 
   const latestStoryboard = storyboards?.[0] ?? null;
   const hasSlideMetadata = (latestStoryboard?.slides?.length ?? 0) > 0;
+  const latestStoryboardKind = latestStoryboard ? getStoryboardKind(latestStoryboard) : null;
   const latestStoryboardSlides: StoryboardSlideWithUrl[] = [];
   for (const slide of [...(latestStoryboard?.slides ?? [])].sort((a, b) => a.order - b.order)) {
     const { data } = await supabase.storage
@@ -107,9 +108,9 @@ export default async function SupervisorRequestDetailPage({
         ).data?.signedUrl ?? null
       : (latestStoryboard?.pdf_url ?? null);
 
-  const { data: comments } = await supabase
+  const { data: rawComments } = await supabase
     .from("storyboard_comments")
-    .select("id,comment,created_at,user_id,profiles!inner(full_name,email)")
+    .select("*,profiles!inner(full_name,email)")
     .eq("request_id", id)
     .order("created_at", { ascending: true })
     .returns<
@@ -117,6 +118,7 @@ export default async function SupervisorRequestDetailPage({
         profiles: { full_name: string | null; email: string | null };
       })[]
     >();
+  const comments = await withSignedCommentAttachments(rawComments ?? []);
 
   const { data: video } = await supabase
     .from("videos")
@@ -191,7 +193,6 @@ export default async function SupervisorRequestDetailPage({
   );
 
   const hasSlideStoryboard = hasSlideMetadata;
-  const hasRenderableSlides = latestStoryboardSlides.length > 0;
   const operatorName = createdByProfile?.full_name || createdByProfile?.email || "Unknown";
   const intakeRow = requestSubmittedDetailRow(request);
 
@@ -269,17 +270,14 @@ export default async function SupervisorRequestDetailPage({
                   </span>
                 </CardHeader>
                 <CardContent>
-                  {hasSlideStoryboard ? (
-                    hasRenderableSlides ? (
-                      <StoryboardSlideGallery slides={latestStoryboardSlides} />
-                    ) : (
-                      <p className="text-sm text-muted-foreground">
-                        Storyboard slides could not be loaded right now.
-                      </p>
-                    )
-                  ) : (
-                    latestStoryboardUrl ? <PdfViewer url={latestStoryboardUrl} /> : null
-                  )}
+                  {latestStoryboardKind ? (
+                    <StoryboardViewer
+                      kind={latestStoryboardKind}
+                      slides={latestStoryboardSlides}
+                      url={latestStoryboardUrl}
+                      mode="view"
+                    />
+                  ) : null}
                 </CardContent>
               </Card>
             ) : (
