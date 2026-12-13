@@ -6,6 +6,7 @@ import { UploadIcon, AlertCircleIcon } from "lucide-react";
 
 import { uploadStoryboardAction, uploadVideoAction } from "@/lib/actions";
 import { createClient } from "@/lib/supabase/client";
+import { isStoryboardVideoPath, STORYBOARD_VIDEO_MAX_BYTES } from "@/lib/storyboard";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -72,7 +73,8 @@ export function AdminUploadForms({ requestId }: { requestId: string }) {
             <UploadIcon className="size-4" /> Upload Storyboard
           </CardTitle>
           <CardDescription>
-            Upload a ZIP exported from storyboard maker with one slide image per shot.
+            Upload a ZIP of slide images (one per shot), a PDF, or a storyboard video (up to
+            100 MB).
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -83,7 +85,21 @@ export function AdminUploadForms({ requestId }: { requestId: string }) {
               const input = event.currentTarget.elements.namedItem("storyboard") as HTMLInputElement;
               const file = input.files?.[0];
               if (!file) {
-                setStoryboardError("Please select a storyboard ZIP.");
+                setStoryboardError("Please select a storyboard file.");
+                return;
+              }
+              const isVideo = isStoryboardVideoPath(file.name);
+              const lowerName = file.name.toLowerCase();
+              if (!isVideo && !lowerName.endsWith(".zip") && !lowerName.endsWith(".pdf")) {
+                setStoryboardError(
+                  "Storyboard must be a ZIP of slides, a PDF, or a video (MP4, MOV, M4V, WEBM).",
+                );
+                return;
+              }
+              if (isVideo && file.size > STORYBOARD_VIDEO_MAX_BYTES) {
+                setStoryboardError(
+                  `Storyboard video is ${(file.size / 1024 / 1024).toFixed(1)} MB. The limit is 100 MB.`,
+                );
                 return;
               }
               startStoryboard(async () => {
@@ -111,18 +127,18 @@ export function AdminUploadForms({ requestId }: { requestId: string }) {
             className="space-y-3"
           >
             <div className="space-y-2">
-              <Label htmlFor="storyboard">Storyboard ZIP</Label>
+              <Label htmlFor="storyboard">Storyboard file</Label>
               <Input
                 ref={storyboardInputRef}
                 id="storyboard"
                 type="file"
                 name="storyboard"
-                accept=".zip,application/zip"
+                accept=".zip,application/zip,.pdf,application/pdf,video/mp4,video/quicktime,video/webm,.mp4,.mov,.m4v,.webm"
                 required
               />
             </div>
             <Button type="submit" disabled={storyboardPending} size="sm" className="w-full">
-              {storyboardPending ? "Uploading..." : "Upload ZIP"}
+              {storyboardPending ? "Uploading..." : "Upload Storyboard"}
             </Button>
             {storyboardError ? (
               <Alert variant="destructive">

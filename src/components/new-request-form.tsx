@@ -5,6 +5,13 @@ import { useRouter } from "next/navigation";
 
 import { REQUEST_FORM_FIELDS } from "@/config/request-form";
 import { resolveRequestFieldCopy } from "@/config/request-form-doctor-type-copy";
+import {
+  DEFAULT_VIDEO_DURATION,
+  isVideoDuration,
+  VIDEO_DURATION_FIELD,
+  VIDEO_DURATION_OPTIONS,
+} from "@/config/video-duration";
+import { PHOTO_ACCEPT } from "@/lib/photo-formats";
 import { saveRequestDraftAction, submitRequestAction } from "@/lib/actions";
 import {
   MAX_ADDITIONAL_REFERENCE_PHOTOS,
@@ -34,7 +41,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { AlertCircleIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import { AlertCircleIcon, CameraIcon, CheckCircle2Icon, PlusIcon, Trash2Icon } from "lucide-react";
 
 const selectClassName =
   "h-11 w-full rounded-sm border border-input bg-background px-3.5 text-sm outline-none transition-[border-color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30";
@@ -45,6 +52,52 @@ const DOCTOR_TYPE_OPTIONS = [
   { value: "General", label: "General" },
 ] as const;
 
+/** Button that opens a file picker allowing several images at once. */
+function MultiImagePickerButton({
+  label,
+  disabled,
+  variant = "outline",
+  className,
+  onFiles,
+}: {
+  label: string;
+  disabled?: boolean;
+  variant?: "outline" | "ghost";
+  className?: string;
+  onFiles: (files: File[]) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={PHOTO_ACCEPT}
+        multiple
+        hidden
+        onChange={(event) => {
+          const files = Array.from(event.target.files ?? []).filter((file) => file.size > 0);
+          event.target.value = "";
+          if (files.length > 0) {
+            onFiles(files);
+          }
+        }}
+      />
+      <Button
+        type="button"
+        variant={variant}
+        size="sm"
+        className={className}
+        disabled={disabled}
+        onClick={() => inputRef.current?.click()}
+      >
+        <PlusIcon className="size-3.5" />
+        {label}
+      </Button>
+    </>
+  );
+}
+
 function buildInitialFormValues(
   initialDoctorName?: string,
   initialFormData?: Record<string, string>,
@@ -52,6 +105,9 @@ function buildInitialFormValues(
   const initialValues: Record<string, string> = {
     doctor_name: initialDoctorName ?? "",
     doctor_type: initialFormData?.doctor_type ?? "",
+    video_duration: isVideoDuration(initialFormData?.video_duration)
+      ? initialFormData.video_duration
+      : DEFAULT_VIDEO_DURATION,
   };
 
   for (const field of REQUEST_FORM_FIELDS) {
@@ -275,6 +331,7 @@ function NewRequestFormInner({
   const uploadGeneration = useRef<Record<string, number>>({});
   const inflightUploads = useRef<Map<string, Promise<void>>>(new Map());
   const pendingRetries = useRef<Map<string, () => void>>(new Map());
+  const [photoLimitNotice, setPhotoLimitNotice] = useState("");
   const [extraReferenceSlots, setExtraReferenceSlotsState] = useState<ExtraReferenceSlot[]>(() =>
     createExtraReferenceSlots(initialAdditionalReferencePhotos),
   );
@@ -703,25 +760,6 @@ function NewRequestFormInner({
     );
   };
 
-  const addExtraReferenceSlot = () => {
-    setExtraReferenceSlots((current) => {
-      if (current.length >= MAX_ADDITIONAL_REFERENCE_PHOTOS) {
-        return current;
-      }
-      return [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          age: "",
-          path: "",
-          previewUrl: "",
-          uploading: false,
-          uploadError: "",
-        },
-      ];
-    });
-  };
-
   const removeExtraReferenceSlot = (id: string) => {
     forgetUpload(`extra:${id}`);
     setExtraReferenceSlots((current) => {
@@ -731,6 +769,29 @@ function NewRequestFormInner({
       }
       return current.filter((s) => s.id !== id);
     });
+  };
+
+  const addExtraReferencePhotos = (files: File[]) => {
+    const room = MAX_ADDITIONAL_REFERENCE_PHOTOS - extraReferenceSlots.length;
+    const accepted = files.slice(0, Math.max(0, room));
+    setPhotoLimitNotice(
+      files.length > accepted.length
+        ? `Only ${MAX_ADDITIONAL_REFERENCE_PHOTOS} optional photos are allowed, so ${files.length - accepted.length} were not added.`
+        : "",
+    );
+    const ids = accepted.map(() => crypto.randomUUID());
+    setExtraReferenceSlots((current) => [
+      ...current,
+      ...ids.map((id) => ({
+        id,
+        age: "",
+        path: "",
+        previewUrl: "",
+        uploading: false,
+        uploadError: "",
+      })),
+    ]);
+    accepted.forEach((file, index) => handleExtraReferenceFileChange(ids[index], file));
   };
 
   const updateExtraReferenceAge = (id: string, age: string) => {
@@ -797,29 +858,6 @@ function NewRequestFormInner({
     );
   };
 
-  const addSupportingPhotoSlot = (fieldKey: string) => {
-    setSupportingPhotoSlots((current) => {
-      const currentSlots = current[fieldKey] ?? [];
-      if (currentSlots.length >= MAX_SUPPORTING_PHOTOS_PER_FIELD) {
-        return current;
-      }
-      return {
-        ...current,
-        [fieldKey]: [
-          ...currentSlots,
-          {
-            id: crypto.randomUUID(),
-            fieldKey,
-            path: "",
-            previewUrl: "",
-            uploading: false,
-            uploadError: "",
-          },
-        ],
-      };
-    });
-  };
-
   const removeSupportingPhotoSlot = (fieldKey: string, id: string) => {
     forgetUpload(`supporting:${id}`);
     setSupportingPhotoSlots((current) => {
@@ -832,6 +870,32 @@ function NewRequestFormInner({
         [fieldKey]: (current[fieldKey] ?? []).filter((s) => s.id !== id),
       };
     });
+  };
+
+  const addSupportingPhotos = (fieldKey: string, files: File[]) => {
+    const room = MAX_SUPPORTING_PHOTOS_PER_FIELD - (supportingPhotoSlots[fieldKey]?.length ?? 0);
+    const accepted = files.slice(0, Math.max(0, room));
+    setPhotoLimitNotice(
+      files.length > accepted.length
+        ? `Only ${MAX_SUPPORTING_PHOTOS_PER_FIELD} images are allowed per answer, so ${files.length - accepted.length} were not added.`
+        : "",
+    );
+    const ids = accepted.map(() => crypto.randomUUID());
+    setSupportingPhotoSlots((current) => ({
+      ...current,
+      [fieldKey]: [
+        ...(current[fieldKey] ?? []),
+        ...ids.map((id) => ({
+          id,
+          fieldKey,
+          path: "",
+          previewUrl: "",
+          uploading: false,
+          uploadError: "",
+        })),
+      ],
+    }));
+    accepted.forEach((file, index) => handleSupportingPhotoFileChange(fieldKey, ids[index], file));
   };
 
   const handleSupportingPhotoFileChange = (
@@ -973,6 +1037,7 @@ function NewRequestFormInner({
     const formData = new FormData(form);
     const doctorName = String(formData.get("doctor_name") ?? "").trim();
     const doctorType = String(formData.get("field_doctor_type") ?? "").trim();
+    const videoDuration = String(formData.get("field_video_duration") ?? "").trim();
     const youngPhotoAge = String(formData.get("field_young_photo_age") ?? "").trim();
     const currentPhotoAge = String(formData.get("field_current_photo_age") ?? "").trim();
 
@@ -1029,6 +1094,14 @@ function NewRequestFormInner({
         setIsSubmitting(false);
         setSubmitIntent(null);
         focusField("field_doctor_type");
+        return;
+      }
+
+      if (!videoDuration) {
+        setError("Please select the video duration.");
+        setIsSubmitting(false);
+        setSubmitIntent(null);
+        focusField("field_video_duration");
         return;
       }
 
@@ -1216,25 +1289,52 @@ function NewRequestFormInner({
     }
 
     const slots = supportingPhotoSlots[fieldKey] ?? [];
+    const highlight = getSupportingPhotoConfig(fieldKey)?.highlight;
+    const hasAttachedPhoto = slots.some((slot) => slot.path || slot.uploading);
 
     return (
-      <div className="mt-3 rounded-sm bg-muted/20 px-3 py-2.5">
+      <div
+        className={
+          highlight && !hasAttachedPhoto
+            ? "mt-3 rounded-sm border border-amber-300 bg-amber-50 px-3 py-3 dark:border-amber-500/40 dark:bg-amber-500/10"
+            : "mt-3 rounded-sm bg-muted/20 px-3 py-2.5"
+        }
+      >
+        {highlight ? (
+          hasAttachedPhoto ? (
+            <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2Icon className="size-3.5" />
+              Photo added. This will help make a better video.
+            </p>
+          ) : (
+            <div className="mb-2 flex items-start gap-2.5">
+              <CameraIcon className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-400" />
+              <div className="space-y-0.5">
+                <p className="text-sm font-medium text-amber-900 dark:text-amber-200">
+                  {highlight.title}{" "}
+                  <span className="text-xs font-normal uppercase tracking-[0.08em]">
+                    · Recommended
+                  </span>
+                </p>
+                <p className="text-xs leading-5 text-amber-900/80 dark:text-amber-200/80">
+                  {highlight.message}
+                </p>
+              </div>
+            </div>
+          )
+        ) : null}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">
-            Optional images for this answer
-            {slots.length > 0 ? ` (${slots.length}/${MAX_SUPPORTING_PHOTOS_PER_FIELD})` : ""}
+            {highlight ? "Images for this answer" : "Optional images for this answer"}
+            {` · ${slots.length} of ${MAX_SUPPORTING_PHOTOS_PER_FIELD}. You can select several at once.`}
           </p>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
+          <MultiImagePickerButton
+            label={slots.length > 0 ? "Add more images" : "Add images"}
+            variant={highlight && !hasAttachedPhoto ? "outline" : "ghost"}
             className="h-8 shrink-0 gap-1.5 px-2 text-xs"
-            onClick={() => addSupportingPhotoSlot(fieldKey)}
+            onFiles={(files) => addSupportingPhotos(fieldKey, files)}
             disabled={isSubmitting || slots.length >= MAX_SUPPORTING_PHOTOS_PER_FIELD}
-          >
-            <PlusIcon className="size-3.5" />
-            Add image
-          </Button>
+          />
         </div>
 
         {slots.length > 0 ? (
@@ -1283,7 +1383,7 @@ function NewRequestFormInner({
                       <Input
                         id={`supporting_file_${slot.id}`}
                         type="file"
-                        accept="image/*"
+                        accept={PHOTO_ACCEPT}
                         disabled={isSubmitting}
                         className="h-auto min-h-10 w-full py-2 text-sm"
                         onChange={(event) =>
@@ -1418,6 +1518,30 @@ function NewRequestFormInner({
             </select>
           </div>
 
+          <div className="space-y-2">
+            <Label htmlFor="field_video_duration">{VIDEO_DURATION_FIELD.label} *</Label>
+            <p className="text-sm leading-6 text-muted-foreground">
+              {VIDEO_DURATION_FIELD.description}
+            </p>
+            <select
+              id="field_video_duration"
+              name="field_video_duration"
+              required
+              value={formValues.video_duration ?? ""}
+              onChange={(event) => updateFieldValue("video_duration", event.target.value)}
+              className={selectClassName}
+            >
+              <option value="" disabled>
+                Select video duration
+              </option>
+              {VIDEO_DURATION_OPTIONS.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div className="grid gap-5 md:grid-cols-2 md:items-stretch">
             {activeFields.map((field) => {
               const copy = resolveRequestFieldCopy(field, formValues.doctor_type ?? "");
@@ -1427,7 +1551,10 @@ function NewRequestFormInner({
                   className={
                     field.type === "textarea"
                       ? "space-y-2 md:col-span-2"
-                      : "flex h-full min-h-0 flex-col gap-2"
+                      : getSupportingPhotoConfig(field.key)
+                        ? // Fields with a photo box take the full row so the box doesn't stretch the neighbour.
+                          "flex flex-col gap-2 md:col-span-2"
+                        : "flex h-full min-h-0 flex-col gap-2"
                   }
                 >
                   <Label htmlFor={`field_${field.key}`}>
@@ -1639,7 +1766,7 @@ function NewRequestFormInner({
               <Input
                 id="young_photo"
                 type="file"
-                accept="image/*"
+                accept={PHOTO_ACCEPT}
                 onChange={handleYoungPhotoChange}
               />
               {youngUploading ? (
@@ -1686,7 +1813,7 @@ function NewRequestFormInner({
               <Input
                 id="current_photo"
                 type="file"
-                accept="image/*"
+                accept={PHOTO_ACCEPT}
                 onChange={handleCurrentPhotoChange}
               />
               {currentUploading ? (
@@ -1717,28 +1844,23 @@ function NewRequestFormInner({
                 <p className="text-sm font-medium">Optional reference photos</p>
                 <p className="text-sm text-muted-foreground">
                   Add up to {MAX_ADDITIONAL_REFERENCE_PHOTOS} more ({MAX_REFERENCE_PHOTOS_TOTAL}{" "}
-                  photos total). Each needs an age in the photo and an image.
+                  photos total). You can select several at once; each needs the age in that photo.
                 </p>
               </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
+              <MultiImagePickerButton
+                label={extraReferenceSlots.length > 0 ? "Add more photos" : "Add photos"}
                 className="shrink-0 gap-1.5"
-                onClick={addExtraReferenceSlot}
+                onFiles={addExtraReferencePhotos}
                 disabled={
                   isSubmitting ||
                   extraReferenceSlots.length >= MAX_ADDITIONAL_REFERENCE_PHOTOS
                 }
-              >
-                <PlusIcon className="size-4" />
-                Add photo
-              </Button>
+              />
             </div>
 
             {extraReferenceSlots.length === 0 ? (
               <p className="text-sm text-muted-foreground">
-                No optional photos yet. Use &quot;Add photo&quot; if you want more life stages.
+                No optional photos yet. Use &quot;Add photos&quot; to pick one or more, then enter the age for each.
               </p>
             ) : (
               <ul className="space-y-4">
@@ -1793,7 +1915,7 @@ function NewRequestFormInner({
                         <Input
                           id={`extra_ref_file_${slot.id}`}
                           type="file"
-                          accept="image/*"
+                          accept={PHOTO_ACCEPT}
                           disabled={isSubmitting}
                           onChange={(e) =>
                             handleExtraReferenceFileChange(slot.id, e.target.files?.[0])
@@ -1819,6 +1941,12 @@ function NewRequestFormInner({
         </CardContent>
       </Card>
 
+      {photoLimitNotice ? (
+        <Alert>
+          <AlertCircleIcon />
+          <AlertDescription>{photoLimitNotice}</AlertDescription>
+        </Alert>
+      ) : null}
       {error ? (
         <Alert variant="destructive">
           <AlertCircleIcon />

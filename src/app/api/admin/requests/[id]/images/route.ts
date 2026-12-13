@@ -58,6 +58,7 @@ export async function GET(
 
   const adminClient = createAdminClient();
   const zip = new JSZip();
+  const rootFolder = safeZipName(request.doctor_name);
   const missingFiles: string[] = [];
 
   for (const asset of imageAssets) {
@@ -67,7 +68,7 @@ export async function GET(
       continue;
     }
 
-    zip.file(asset.fileName, await data.arrayBuffer());
+    zip.file(`${rootFolder}/${asset.fileName}`, await data.arrayBuffer());
   }
 
   if (Object.keys(zip.files).length === 0) {
@@ -76,7 +77,7 @@ export async function GET(
 
   if (missingFiles.length > 0) {
     zip.file(
-      "missing-images.txt",
+      `${rootFolder}/missing-images.txt`,
       `These images could not be added to the ZIP:\n${missingFiles.map((label) => `- ${label}`).join("\n")}\n`,
     );
   }

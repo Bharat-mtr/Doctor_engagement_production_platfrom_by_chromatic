@@ -6,10 +6,9 @@ import { AdminUploadForms } from "@/components/admin-upload-forms";
 import { CommentThread } from "@/components/comment-thread";
 import { JsonCopyPanel } from "@/components/json-copy-panel";
 import { PhotoLightbox } from "@/components/photo-lightbox";
-import { PdfViewer } from "@/components/pdf-viewer";
 import { RequestFormPreview } from "@/components/request-form-preview";
 import { RequestRealtimeRefresh } from "@/components/request-realtime-refresh";
-import { StoryboardSlideGallery } from "@/components/storyboard-slide-gallery";
+import { StoryboardViewer } from "@/components/storyboard-viewer";
 import { StatusBadge } from "@/components/status-badge";
 import { VideoPlayer } from "@/components/video-player";
 import { REQUEST_FORM_FIELDS } from "@/config/request-form";
@@ -32,11 +31,12 @@ import { STATUS_OPTIONS } from "@/lib/constants";
 import { getRequestImageAssets } from "@/lib/request-image-assets";
 import { intakeSubmittedDisplayValue } from "@/lib/request-submitted-at";
 import { profileDisplayName } from "@/lib/profile-display";
-import { StoryboardSlideWithUrl } from "@/lib/storyboard";
+import { getStoryboardKind, StoryboardSlideWithUrl } from "@/lib/storyboard";
 import {
   parseAdditionalReferencePhotos,
   parseAssetPathStrings,
 } from "@/lib/additional-reference-photos";
+import { withSignedCommentAttachments } from "@/lib/feedback-attachments";
 import { createClient } from "@/lib/supabase/server";
 import { SubmitButton } from "@/components/submit-button";
 import {
@@ -104,6 +104,7 @@ export default async function AdminRequestDetailPage({
 
   const latestStoryboard = storyboards?.[0] ?? null;
   const hasSlideMetadata = (latestStoryboard?.slides?.length ?? 0) > 0;
+  const latestStoryboardKind = latestStoryboard ? getStoryboardKind(latestStoryboard) : null;
   const latestStoryboardSlides: StoryboardSlideWithUrl[] = [];
   for (const slide of [...(latestStoryboard?.slides ?? [])].sort((a, b) => a.order - b.order)) {
     const { data } = await supabase.storage
@@ -126,9 +127,9 @@ export default async function AdminRequestDetailPage({
       ).data?.signedUrl ?? null
     : (latestStoryboard?.pdf_url ?? null);
 
-  const { data: comments } = await supabase
+  const { data: rawComments } = await supabase
     .from("storyboard_comments")
-    .select("id,comment,created_at,user_id,profiles!inner(full_name,email)")
+    .select("*,profiles!inner(full_name,email)")
     .eq("request_id", id)
     .order("created_at", { ascending: true })
     .returns<
@@ -136,6 +137,7 @@ export default async function AdminRequestDetailPage({
         profiles: { full_name: string | null; email: string | null };
       })[]
     >();
+  const comments = await withSignedCommentAttachments(rawComments ?? []);
 
   const { data: video } = await supabase
     .from("videos")
@@ -208,6 +210,13 @@ export default async function AdminRequestDetailPage({
       section: "Basic Details",
       required: true,
       description: "Key opinion leader (KOL), key brand leader (KBL), or a general participant.",
+    },
+    {
+      key: "video_duration",
+      label: "Video Duration",
+      value: formatPreviewValue(request.form_data.video_duration),
+      section: "Basic Details",
+      required: true,
     },
     ...REQUEST_FORM_FIELDS.filter(
       (field) => field.active !== false && field.key !== "personal_journey",
@@ -431,14 +440,13 @@ export default async function AdminRequestDetailPage({
                   </span>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  {latestStoryboardSlides.length > 0 ? (
-                    <StoryboardSlideGallery slides={latestStoryboardSlides} />
-                  ) : hasSlideMetadata ? (
-                    <p className="text-sm text-muted-foreground">
-                      Storyboard slides could not be loaded right now.
-                    </p>
-                  ) : latestStoryboardUrl ? (
-                    <PdfViewer url={latestStoryboardUrl} />
+                  {latestStoryboardKind ? (
+                    <StoryboardViewer
+                      kind={latestStoryboardKind}
+                      slides={latestStoryboardSlides}
+                      url={latestStoryboardUrl}
+                      mode="view"
+                    />
                   ) : null}
 
                   <div className="rounded-sm border bg-muted/30 p-4">
@@ -448,7 +456,11 @@ export default async function AdminRequestDetailPage({
                         <div key={item.id} className="flex items-center justify-between gap-3 text-sm">
                           <span className="text-muted-foreground">
                             v{item.version}
-                            {item.slides?.length ? ` • ${item.slides.length} slides` : " • PDF"}
+                            {item.slides?.length
+                              ? ` • ${item.slides.length} slides`
+                              : getStoryboardKind(item) === "video"
+                                ? " • Video"
+                                : " • PDF"}
                           </span>
                           <span className="text-xs text-muted-foreground">
                             {new Date(item.created_at).toLocaleString()}
@@ -477,7 +489,12 @@ export default async function AdminRequestDetailPage({
                 <CardTitle className="text-base">Comments</CardTitle>
               </CardHeader>
               <CardContent>
-                <CommentThread requestId={request.id} comments={comments ?? []} canComment />
+                <CommentThread
+                  requestId={request.id}
+                  comments={comments ?? []}
+                  canComment
+                  showRevisionDownloads
+                />
               </CardContent>
             </Card>
           </div>

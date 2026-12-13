@@ -1,19 +1,24 @@
 "use server";
 
+import {
+  areAttachmentPathsAllowed,
+  collectFeedbackAttachments,
+  FeedbackAttachment,
+  parseOverallAttachmentsJson,
+} from "@/lib/storyboard";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
-import { approveStoryboardAction, requestStoryboardRevisionAction } from "@/lib/actions";
+import { sendStoryboardApproval, sendStoryboardRevision } from "@/lib/actions";
 import {
   buildDoctorReviewLink,
-  buildDoctorStoryboardReviewSummary,
   DOCTOR_REVIEW_LINK_TTL_HOURS,
   generateDoctorReviewToken,
   getRequestBaseUrl,
   hashDoctorReviewToken,
   isDoctorReviewExpired,
   parseStoryboardReviewSelections,
-  validateStoryboardSelectionsAgainstSlides,
+  validateStoryboardSelectionsAgainstStoryboard,
 } from "@/lib/doctor-storyboard-review";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
@@ -147,17 +152,27 @@ export async function revokeDoctorStoryboardReviewLinkAction(formData: FormData)
   revalidatePath(`/requests/${requestId}`);
 }
 
-export async function applyDoctorStoryboardReviewAction(formData: FormData) {
+export type ApplyDoctorReviewState = { error: string };
+
+/**
+ * Applies a doctor's submitted review (approve or request a revision).
+ * The review is only marked "applied" when that worked; otherwise ops sees why, and the
+ * doctor's feedback stays available.
+ */
+export async function applyDoctorStoryboardReviewAction(
+  _previousState: ApplyDoctorReviewState,
+  formData: FormData,
+): Promise<ApplyDoctorReviewState> {
   const requestId = String(formData.get("request_id") ?? "").trim();
   const sessionId = String(formData.get("session_id") ?? "").trim();
 
   if (!requestId || !sessionId) {
-    return;
+    return { error: "Missing review details. Refresh the page and try again." };
   }
 
   const owned = await getOwnedStoryboardReviewRequest(requestId);
   if (!owned) {
-    return;
+    return { error: "This request can't be updated right now. Refresh the page and try again." };
   }
 
   const adminClient = createAdminClient();
@@ -169,58 +184,41 @@ export async function applyDoctorStoryboardReviewAction(formData: FormData) {
     .maybeSingle<DoctorStoryboardReviewSessionRow>();
 
   if (!session || session.status !== "submitted" || !session.submitted_decision) {
-    return;
+    return { error: "This doctor review was already applied or is no longer available." };
   }
 
+  let result: Awaited<ReturnType<typeof sendStoryboardRevision>>;
   if (session.submitted_decision === "approve") {
     const actionFormData = new FormData();
     actionFormData.set("request_id", requestId);
-    await approveStoryboardAction(actionFormData);
+    result = await sendStoryboardApproval(actionFormData);
   } else {
-    const summary = buildDoctorStoryboardReviewSummary(
-      session.submitted_decision,
-      session.submitted_comment ?? "",
-      session.submitted_selections ?? [],
-    );
-
+    // One revision comment carries everything the doctor sent (comments, overall note, photos),
+    // so it can be downloaded as its own revision pack.
     const actionFormData = new FormData();
     actionFormData.set("request_id", requestId);
+    actionFormData.set("feedback_source", "doctor");
     if ((session.submitted_selections?.length ?? 0) > 0) {
       actionFormData.set(
         "selections_json",
         JSON.stringify(session.submitted_selections ?? []),
       );
     }
-
     if (session.submitted_comment?.trim()) {
-      const supabase = await createClient();
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (user) {
-        await adminClient.from("storyboard_comments").insert({
-          request_id: requestId,
-          user_id: user.id,
-          comment: `Doctor overall storyboard feedback:\n\n${session.submitted_comment.trim()}`,
-        });
-      }
+      actionFormData.set("overall_comment", session.submitted_comment.trim());
+    }
+    if ((session.submitted_attachments?.length ?? 0) > 0) {
+      actionFormData.set(
+        "overall_attachments_json",
+        JSON.stringify(session.submitted_attachments ?? []),
+      );
     }
 
-    if (summary && (session.submitted_selections?.length ?? 0) === 0) {
-      const supabase = await createClient();
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      if (user) {
-        await adminClient.from("storyboard_comments").insert({
-          request_id: requestId,
-          user_id: user.id,
-          comment: summary,
-        });
-      }
-    }
+    result = await sendStoryboardRevision(actionFormData);
+  }
 
-    await requestStoryboardRevisionAction(actionFormData);
+  if (!result.ok) {
+    return { error: `The doctor's review wasn't applied: ${result.error}` };
   }
 
   await adminClient
@@ -230,6 +228,7 @@ export async function applyDoctorStoryboardReviewAction(formData: FormData) {
     .eq("status", "submitted");
 
   revalidatePath(`/requests/${requestId}`);
+  return { error: "" };
 }
 
 export async function submitDoctorStoryboardReviewAction(formData: FormData) {
@@ -268,9 +267,13 @@ export async function submitDoctorStoryboardReviewAction(formData: FormData) {
   }
 
   let selections = [];
+  let overallAttachments: FeedbackAttachment[] = [];
   try {
     selections = parseStoryboardReviewSelections(
       String(formData.get("selections_json") ?? "[]"),
+    );
+    overallAttachments = parseOverallAttachmentsJson(
+      String(formData.get("overall_attachments_json") ?? ""),
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : "Invalid storyboard feedback.";
@@ -279,15 +282,31 @@ export async function submitDoctorStoryboardReviewAction(formData: FormData) {
 
   if (
     selections.length > 0 &&
-    !validateStoryboardSelectionsAgainstSlides(selections, session.storyboard_slides)
+    !validateStoryboardSelectionsAgainstStoryboard(selections, {
+      slides: session.storyboard_slides,
+      storage_path: session.storyboard_storage_path,
+    })
   ) {
-    redirect(`/doctor-storyboard-review/${token}?error=Invalid slide feedback was submitted.`);
+    redirect(`/doctor-storyboard-review/${token}?error=Invalid storyboard feedback was submitted.`);
+  }
+
+  const attachments = collectFeedbackAttachments(selections, overallAttachments);
+  if (attachments.length > 0) {
+    const { data: reviewedRequest } = await adminClient
+      .from("requests")
+      .select("company_id")
+      .eq("id", session.request_id)
+      .maybeSingle<{ company_id: string }>();
+    if (!reviewedRequest || !areAttachmentPathsAllowed(attachments, reviewedRequest.company_id)) {
+      redirect(`/doctor-storyboard-review/${token}?error=Invalid images were submitted.`);
+    }
   }
 
   if (
     decision === "changes_requested" &&
     !overallComment &&
-    selections.length === 0
+    selections.length === 0 &&
+    overallAttachments.length === 0
   ) {
     redirect(
       `/doctor-storyboard-review/${token}?error=Please add change details before submitting.`,
@@ -301,6 +320,8 @@ export async function submitDoctorStoryboardReviewAction(formData: FormData) {
       submitted_decision: decision,
       submitted_comment: overallComment || null,
       submitted_selections: selections,
+      // Only sent when there are images, so links keep working before the column exists.
+      ...(overallAttachments.length > 0 ? { submitted_attachments: overallAttachments } : {}),
       submitted_at: new Date().toISOString(),
     })
     .eq("id", session.id)

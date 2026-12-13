@@ -5,6 +5,7 @@ import { CheckIcon, CopyIcon, EyeIcon } from "lucide-react";
 
 import {
   applyDoctorStoryboardReviewAction,
+  type ApplyDoctorReviewState,
   type DoctorStoryboardReviewLinkActionState,
   generateDoctorStoryboardReviewLinkAction,
   revokeDoctorStoryboardReviewLinkAction,
@@ -48,6 +49,9 @@ export function DoctorStoryboardReviewLinkPanel({
     generateDoctorStoryboardReviewLinkAction,
     initialState,
   );
+  const [applyState, applyAction] = useActionState(applyDoctorStoryboardReviewAction, {
+    error: "",
+  } as ApplyDoctorReviewState);
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -139,13 +143,18 @@ export function DoctorStoryboardReviewLinkPanel({
                 from the doctor.
               </p>
             ) : null}
-            <form action={applyDoctorStoryboardReviewAction}>
+            <form action={applyAction}>
               <input type="hidden" name="request_id" value={requestId} />
               <input type="hidden" name="session_id" value={session.id} />
               <SubmitButton type="submit" size="sm">
                 {session.decision === "approve" ? "Approve Using Doctor Review" : "Request Revision Using Doctor Review"}
               </SubmitButton>
             </form>
+            {applyState.error ? (
+              <Alert variant="destructive">
+                <AlertDescription>{applyState.error}</AlertDescription>
+              </Alert>
+            ) : null}
           </div>
         ) : null}
       </CardContent>
