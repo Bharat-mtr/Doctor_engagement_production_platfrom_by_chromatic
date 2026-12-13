@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { CheckIcon, ClipboardIcon, Maximize2Icon, XIcon } from "lucide-react";
+import { CheckIcon, ClipboardIcon, DownloadIcon, Maximize2Icon, XIcon } from "lucide-react";
 
 import { JsonRecord } from "@/lib/types";
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,14 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 
-export function JsonCopyPanel({ data }: { data: JsonRecord }) {
+export function JsonCopyPanel({
+  data,
+  downloadUrl,
+}: {
+  data: JsonRecord;
+  /** When set, shows "Download JSON + files": a ZIP of this JSON with every uploaded file. */
+  downloadUrl?: string;
+}) {
   const [copied, setCopied] = useState(false);
   const [pretty, setPretty] = useState(true);
   const [fullScreen, setFullScreen] = useState(false);
@@ -25,7 +32,14 @@ export function JsonCopyPanel({ data }: { data: JsonRecord }) {
       <CardHeader>
         <CardTitle>Request JSON</CardTitle>
         <CardAction>
-          <div className="flex gap-1.5">
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {downloadUrl ? (
+              <Button asChild variant="outline" size="xs">
+                <a href={downloadUrl} download>
+                  <DownloadIcon /> Download JSON + files
+                </a>
+              </Button>
+            ) : null}
             <Button
               variant="outline"
               size="xs"
