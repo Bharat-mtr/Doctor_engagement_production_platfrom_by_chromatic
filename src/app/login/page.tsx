@@ -1,6 +1,7 @@
 import { GalleryVerticalEnd } from "lucide-react";
 
 import { LoginForm } from "@/components/login-form";
+import { PostHogReset } from "@/components/posthog-identify";
 
 export default function LoginPage() {
   return (
@@ -16,6 +17,7 @@ export default function LoginPage() {
         </div>
         <div className="flex flex-1 items-center justify-center py-8 lg:py-12">
           <div className="w-full max-w-md">
+            <PostHogReset />
             <LoginForm />
           </div>
         </div>

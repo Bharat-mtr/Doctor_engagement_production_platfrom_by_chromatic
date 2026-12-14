@@ -22,6 +22,7 @@ import {
 } from "@/lib/doctor-storyboard-review";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import { trackDoctorEvent, trackStaffEvent } from "@/lib/analytics";
 import {
   DoctorStoryboardReviewSessionRow,
   RequestRow,
@@ -47,9 +48,9 @@ async function getOwnedStoryboardReviewRequest(requestId: string) {
 
   const { data: request } = await supabase
     .from("requests")
-    .select("id,created_by,status")
+    .select("id,created_by,status,company_id")
     .eq("id", requestId)
-    .maybeSingle<Pick<RequestRow, "id" | "created_by" | "status">>();
+    .maybeSingle<Pick<RequestRow, "id" | "created_by" | "status" | "company_id">>();
 
   if (!request || request.created_by !== user.id || request.status !== "storyboard_review") {
     return null;
@@ -119,6 +120,16 @@ export async function generateDoctorStoryboardReviewLinkAction(
     return { error: error.message, reviewUrl: "", expiresAt: "" };
   }
 
+  await trackStaffEvent(
+    "doctor_storyboard_review_link_generated",
+    {
+      request_id: requestId,
+      company_id: owned.request.company_id,
+      storyboard_version: storyboard.version,
+    },
+    owned.userId,
+  );
+
   revalidatePath(`/requests/${requestId}`);
 
   return {
@@ -148,6 +159,12 @@ export async function revokeDoctorStoryboardReviewLinkAction(formData: FormData)
     .update({ status: "revoked" })
     .eq("request_id", requestId)
     .eq("status", "active");
+
+  await trackStaffEvent(
+    "doctor_storyboard_review_link_revoked",
+    { request_id: requestId, company_id: owned.request.company_id },
+    owned.userId,
+  );
 
   revalidatePath(`/requests/${requestId}`);
 }
@@ -191,6 +208,7 @@ export async function applyDoctorStoryboardReviewAction(
   if (session.submitted_decision === "approve") {
     const actionFormData = new FormData();
     actionFormData.set("request_id", requestId);
+    actionFormData.set("feedback_source", "doctor");
     result = await sendStoryboardApproval(actionFormData);
   } else {
     // One revision comment carries everything the doctor sent (comments, overall note, photos),
@@ -226,6 +244,16 @@ export async function applyDoctorStoryboardReviewAction(
     .update({ status: "applied" })
     .eq("id", session.id)
     .eq("status", "submitted");
+
+  await trackStaffEvent(
+    "doctor_storyboard_review_applied",
+    {
+      request_id: requestId,
+      company_id: owned.request.company_id,
+      decision: session.submitted_decision,
+    },
+    owned.userId,
+  );
 
   revalidatePath(`/requests/${requestId}`);
   return { error: "" };
@@ -333,9 +361,9 @@ export async function submitDoctorStoryboardReviewAction(formData: FormData) {
 
   const { data: request } = await adminClient
     .from("requests")
-    .select("doctor_name,created_by")
+    .select("doctor_name,created_by,company_id")
     .eq("id", session.request_id)
-    .maybeSingle<{ doctor_name: string; created_by: string }>();
+    .maybeSingle<{ doctor_name: string; created_by: string; company_id: string }>();
 
   if (request) {
     await sendPushNotifications(
@@ -350,6 +378,14 @@ export async function submitDoctorStoryboardReviewAction(formData: FormData) {
       },
     );
   }
+
+  trackDoctorEvent("doctor_storyboard_review_submitted", session.request_id, {
+    company_id: request?.company_id,
+    decision,
+    storyboard_version: session.storyboard_version,
+    slide_comment_count: selections.length,
+    photo_count: attachments.length,
+  });
 
   revalidatePath(`/requests/${session.request_id}`);
   redirect(`/doctor-storyboard-review/${token}?submitted=1`);

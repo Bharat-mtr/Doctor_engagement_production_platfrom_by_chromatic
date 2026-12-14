@@ -28,6 +28,7 @@ import {
 } from "@/lib/storyboard";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import { trackStaffEvent } from "@/lib/analytics";
 import { JsonRecord, RequestStatus } from "@/lib/types";
 
 function safeFileName(fileName: string) {
@@ -172,6 +173,8 @@ export async function signInAction(formData: FormData) {
     return { error: "Profile not found. Ask admin to provision your account." };
   }
 
+  await trackStaffEvent("user_signed_in", { role: profile.role }, user.id);
+
   const destinations: Record<string, string> = {
     admin: "/admin/dashboard",
     ops: "/dashboard",
@@ -183,6 +186,7 @@ export async function signInAction(formData: FormData) {
 
 export async function signOutAction() {
   const supabase = await createClient();
+  await trackStaffEvent("user_signed_out");
   await supabase.auth.signOut();
   redirect("/login");
 }
@@ -470,6 +474,16 @@ async function upsertRequestAction(
     });
   }
 
+  await trackStaffEvent(
+    status === "draft"
+      ? "request_draft_saved"
+      : isResubmit
+        ? "request_resubmitted"
+        : "request_submitted",
+    { request_id: savedRequestId, company_id: profile.company_id, is_new: !requestId },
+    user.id,
+  );
+
   if (status === "draft") {
     return {
       redirectTo: savedRequestId ? `/requests/${savedRequestId}` : "/dashboard",
@@ -538,6 +552,8 @@ export async function addCommentAction(formData: FormData) {
     console.error(error.message);
     return;
   }
+
+  await trackStaffEvent("comment_added", { request_id: requestId }, user.id);
 
   revalidatePath(`/requests/${requestId}`);
   revalidatePath(`/admin/requests/${requestId}`);
@@ -726,6 +742,17 @@ export async function sendStoryboardRevision(
     }
   }
 
+  await trackStaffEvent(
+    "storyboard_revision_requested",
+    {
+      request_id: requestId,
+      company_id: request.company_id,
+      revision_number: nextRevisionCount,
+      feedback_source: feedbackSource,
+    },
+    user.id,
+  );
+
   await notifyAdminsForRequest(requestId, {
     title: "Storyboard Revision Needed",
     body: `Upload an updated storyboard for ${request.doctor_name}. Revision ${nextRevisionCount} of ${request.max_storyboard_revisions}.`,
@@ -747,6 +774,7 @@ export async function sendStoryboardApproval(
   formData: FormData,
 ): Promise<StoryboardDecisionResult> {
   const requestId = String(formData.get("request_id") ?? "");
+  const feedbackSource = formData.get("feedback_source") === "doctor" ? "doctor" : "ops";
   if (!requestId) {
     return { ok: false, error: "Missing request." };
   }
@@ -782,6 +810,12 @@ export async function sendStoryboardApproval(
       error: "This storyboard is no longer waiting for review (it was already sent back or approved).",
     };
   }
+
+  await trackStaffEvent(
+    "storyboard_approved",
+    { request_id: requestId, feedback_source: feedbackSource },
+    user.id,
+  );
 
   await notifyAdminsForRequest(requestId, {
     title: "Ready for Video Production",
@@ -824,6 +858,8 @@ export async function updateRequestStatusAction(formData: FormData) {
     console.error(error.message);
     return;
   }
+
+  await trackStaffEvent("request_status_changed", { request_id: requestId, status });
 
   revalidatePath("/admin/dashboard");
   revalidatePath(`/admin/requests/${requestId}`);
@@ -915,6 +951,12 @@ export async function adminRejectRequestToDraftAction(formData: FormData) {
   revalidatePath(`/requests/${requestId}`);
   revalidatePath(`/requests/${requestId}/edit`);
   revalidatePath(`/supervisor/requests/${requestId}`);
+
+  await trackStaffEvent(
+    "request_rejected_to_draft",
+    { request_id: requestId, previous_status: requestRow.status },
+    user.id,
+  );
 
   const summary =
     reason.length > 140 ? `${reason.slice(0, 137).trimEnd()}…` : reason;
@@ -1064,6 +1106,16 @@ export async function uploadStoryboardAction(formData: FormData) {
   revalidatePath(`/requests/${requestId}`);
   revalidatePath(`/supervisor/requests/${requestId}`);
 
+  await trackStaffEvent(
+    "storyboard_uploaded",
+    {
+      request_id: requestId,
+      company_id: requestDetails?.company_id,
+      storyboard_version: nextVersion,
+    },
+    user.id,
+  );
+
   if (requestDetails) {
     await sendPushNotifications(
       {
@@ -1157,6 +1209,12 @@ export async function uploadVideoAction(formData: FormData) {
   revalidatePath("/admin/dashboard");
   revalidatePath("/supervisor/dashboard");
 
+  await trackStaffEvent(
+    "video_uploaded",
+    { request_id: requestId, company_id: requestDetails?.company_id },
+    user.id,
+  );
+
   if (requestDetails) {
     await sendPushNotifications(
       {
@@ -1232,6 +1290,8 @@ export async function createCompanyWithOpsAction(formData: FormData) {
     return;
   }
 
+  await trackStaffEvent("company_created", { company_id: company.id, first_user_role: role });
+
   revalidatePath("/admin/companies");
 }
 
@@ -1276,6 +1336,8 @@ export async function addUserToCompanyAction(formData: FormData) {
     console.error(profileError.message);
     return;
   }
+
+  await trackStaffEvent("user_added_to_company", { company_id: companyId, new_user_role: role });
 
   revalidatePath("/admin/companies");
 }

@@ -19,6 +19,8 @@
     "next": "16.1.6",
     "nextjs-toploader": "^3.9.17",
     "pdfjs-dist": "^5.5.207",
+    "posthog-js": "^1.458.10",
+    "posthog-node": "^6.9.0",
     "radix-ui": "^1.4.3",
     "react": "19.2.3",
     "react-dom": "19.2.3",

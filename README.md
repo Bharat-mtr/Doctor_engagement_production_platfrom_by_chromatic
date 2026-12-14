@@ -22,6 +22,7 @@ MVP management platform for:
    - `NEXT_PUBLIC_SUPABASE_URL`
    - `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
    - `SUPABASE_SECRET_KEY`
+   - `NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN` and `NEXT_PUBLIC_POSTHOG_HOST` (optional: analytics is off without them)
 4. Apply SQL migration in Supabase SQL editor:
    - `supabase/migration.sql`
 5. Start app:
