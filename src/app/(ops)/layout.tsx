@@ -1,4 +1,5 @@
 import { DashboardShell } from "@/components/dashboard-shell";
+import { PostHogIdentify } from "@/components/posthog-identify";
 import { requireRole } from "@/lib/auth";
 
 export default async function OpsLayout({
@@ -14,6 +15,13 @@ export default async function OpsLayout({
         { href: "/requests/new", label: "New Request" },
       ]}
     >
+      <PostHogIdentify
+        userId={profile.id}
+        email={profile.email}
+        name={profile.full_name}
+        role={profile.role}
+        companyId={profile.company_id}
+      />
       {children}
     </DashboardShell>
   );

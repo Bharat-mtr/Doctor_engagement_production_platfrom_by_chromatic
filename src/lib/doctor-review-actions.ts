@@ -16,6 +16,7 @@ import {
 import { sendPushNotifications } from "@/lib/push-notifications";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import { trackDoctorEvent, trackStaffEvent } from "@/lib/analytics";
 import {
   DoctorReviewSessionRow,
   RequestRow,
@@ -49,9 +50,9 @@ async function getOwnedOpsRequest(requestId: string) {
 
   const { data: request } = await supabase
     .from("requests")
-    .select("id,created_by,doctor_name,form_data,status")
+    .select("id,created_by,doctor_name,form_data,status,company_id")
     .eq("id", requestId)
-    .maybeSingle<Pick<RequestRow, "id" | "created_by" | "doctor_name" | "form_data" | "status">>();
+    .maybeSingle<Pick<RequestRow, "id" | "created_by" | "doctor_name" | "form_data" | "status" | "company_id">>();
 
   if (!request || request.created_by !== user.id || request.status !== "draft") {
     return null;
@@ -112,6 +113,12 @@ export async function generateDoctorReviewLinkAction(
     };
   }
 
+  await trackStaffEvent(
+    "doctor_review_link_generated",
+    { request_id: owned.request.id, company_id: owned.request.company_id },
+    owned.userId,
+  );
+
   const reviewUrl = buildDoctorReviewLink(await getRequestBaseUrl(), token);
 
   revalidatePath(`/requests/${requestId}`);
@@ -140,6 +147,12 @@ export async function revokeDoctorReviewLinkAction(formData: FormData) {
     .update({ status: "revoked" })
     .eq("request_id", owned.request.id)
     .eq("status", "active");
+
+  await trackStaffEvent(
+    "doctor_review_link_revoked",
+    { request_id: owned.request.id, company_id: owned.request.company_id },
+    owned.userId,
+  );
 
   revalidatePath(`/requests/${requestId}`);
 }
@@ -195,6 +208,12 @@ export async function applyDoctorReviewChangesAction(formData: FormData) {
   if (updateSessionError) {
     console.error(updateSessionError.message);
   }
+
+  await trackStaffEvent(
+    "doctor_review_changes_applied",
+    { request_id: owned.request.id, company_id: owned.request.company_id },
+    owned.userId,
+  );
 
   revalidatePath(`/requests/${requestId}`);
   revalidatePath(`/admin/requests/${requestId}`);
@@ -254,9 +273,9 @@ export async function submitDoctorReviewAction(formData: FormData) {
 
   const { data: request } = await adminClient
     .from("requests")
-    .select("doctor_name,created_by")
+    .select("doctor_name,created_by,company_id")
     .eq("id", session.request_id)
-    .maybeSingle<{ doctor_name: string; created_by: string }>();
+    .maybeSingle<{ doctor_name: string; created_by: string; company_id: string }>();
 
   if (request) {
     await sendPushNotifications(
@@ -271,6 +290,10 @@ export async function submitDoctorReviewAction(formData: FormData) {
       },
     );
   }
+
+  trackDoctorEvent("doctor_review_submitted", session.request_id, {
+    company_id: request?.company_id,
+  });
 
   revalidatePath(`/requests/${session.request_id}`);
   redirect(`/doctor-review/${token}?submitted=1`);
