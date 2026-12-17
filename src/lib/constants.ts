@@ -12,7 +12,7 @@ export const REQUEST_STATUSES: RequestStatus[] = [
 ];
 
 export const STATUS_LABELS: Record<RequestStatus, string> = {
-  draft: "Draft",
+  draft: "Not Submitted",
   form_submitted: "Form Submitted",
   storyboard_in_progress: "Storyboard In Progress",
   storyboard_review: "Storyboard Review",
