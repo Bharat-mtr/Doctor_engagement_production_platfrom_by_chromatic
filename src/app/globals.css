@@ -53,6 +53,8 @@
 
 :root {
   --radius: 0.125rem;
+  /* Height of the phone bottom nav (Dashboard / New Request), without the safe area. */
+  --mobile-nav-height: 4.5rem;
   --background: oklch(0.992 0 0);
   --foreground: oklch(0.145 0 0);
   --card: oklch(1 0 0);

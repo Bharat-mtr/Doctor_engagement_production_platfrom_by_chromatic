@@ -4,7 +4,6 @@ import JSZip from "jszip";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
-import { REQUEST_FORM_FIELDS } from "@/config/request-form";
 import { isVideoDuration } from "@/config/video-duration";
 import {
   MAX_ADDITIONAL_REFERENCE_PHOTOS,
@@ -13,6 +12,14 @@ import {
 import { REQUEST_STATUSES } from "@/lib/constants";
 import { notifyAdminsForRequest, sendPushNotifications } from "@/lib/push-notifications";
 import { parseSupportingPhotos } from "@/lib/supporting-photos";
+import {
+  completenessInputFromSavedRequest,
+  describeMissingItems,
+  findMissingRecommendedPhotos,
+  findMissingRequiredItems,
+  type MissingItem,
+  type RecommendedPhotoGap,
+} from "@/lib/request-completeness";
 import {
   areSelectionsValidForStoryboard,
   buildStoryboardRevisionSummary,
@@ -255,46 +262,29 @@ function buildRequestFormData(formData: FormData) {
 
 const ALLOWED_DOCTOR_TYPES = new Set(["KOL", "KBL", "General"]);
 
-function validateFinalRequestSubmission(formData: FormData, data: JsonRecord) {
-  const doctorName = String(formData.get("doctor_name") ?? "").trim();
-  if (!doctorName) {
-    return "Please enter the doctor's full name.";
+function completenessInputFor(doctorName: string, data: JsonRecord) {
+  return completenessInputFromSavedRequest(
+    doctorName,
+    data,
+    parseSupportingPhotos(data.supporting_photos),
+  );
+}
+
+function validateFinalRequestSubmission(doctorName: string, data: JsonRecord) {
+  // Missing required answers and photos: the same check the form and draft page use.
+  const missing = findMissingRequiredItems(completenessInputFor(doctorName, data));
+  if (missing.length > 0) {
+    return describeMissingItems(missing);
   }
 
   const doctorType =
     typeof data.doctor_type === "string" ? String(data.doctor_type).trim() : "";
-  if (!doctorType) {
-    return "Please select a doctor type.";
-  }
   if (!ALLOWED_DOCTOR_TYPES.has(doctorType)) {
     return "Please select a valid doctor type.";
   }
 
   if (!isVideoDuration(data.video_duration)) {
     return "Please select the video duration.";
-  }
-
-  const requiredFields = REQUEST_FORM_FIELDS.filter(
-    (field) => field.active !== false && field.required && field.key !== "personal_journey",
-  );
-  for (const field of requiredFields) {
-    const value = typeof data[field.key] === "string" ? String(data[field.key]).trim() : "";
-    if (!value) {
-      return `Please complete ${field.label}.`;
-    }
-  }
-
-  if (!String(data.young_photo_path ?? "").trim()) {
-    return "Please upload a younger photo.";
-  }
-  if (!String(data.current_photo_path ?? "").trim()) {
-    return "Please upload a current photo.";
-  }
-  if (!String(data.young_photo_age ?? "").trim()) {
-    return "Please enter the age in the younger photo.";
-  }
-  if (!String(data.current_photo_age ?? "").trim()) {
-    return "Please enter the current age in the recent photo.";
   }
 
   const extras = Array.isArray(data.additional_reference_photos)
@@ -352,7 +342,7 @@ async function upsertRequestAction(
 
   const data = buildRequestFormData(formData);
   if (status === "form_submitted") {
-    const validationError = validateFinalRequestSubmission(formData, data);
+    const validationError = validateFinalRequestSubmission(doctorName, data);
     if (validationError) {
       throw new Error(validationError);
     }
@@ -363,7 +353,7 @@ async function upsertRequestAction(
   const rawClientRequestId = String(formData.get("client_request_id") ?? "").trim();
   const clientRequestId = UUID_PATTERN.test(rawClientRequestId) ? rawClientRequestId : "";
   const alreadySavedRedirect = (id: string) => ({
-    redirectTo: status === "draft" ? `/requests/${id}` : "/dashboard",
+    redirectTo: status === "draft" ? `/requests/${id}?saved=1` : "/dashboard",
   });
 
   if (!requestId && clientRequestId) {
@@ -452,11 +442,17 @@ async function upsertRequestAction(
   }
 
   if (status === "form_submitted" && savedRequestId) {
-    await adminClient
-      .from("doctor_review_sessions")
-      .update({ status: "revoked" })
-      .eq("request_id", savedRequestId)
-      .eq("status", "active");
+    await afterRequestSubmitted({
+      requestId: savedRequestId,
+      doctorName,
+      isResubmit,
+      companyId: profile.company_id,
+      userId: user.id,
+      isNew: !requestId,
+      missingRecommendedPhotos: findMissingRecommendedPhotos(completenessInputFor(doctorName, data)),
+      source: "form",
+    });
+    return { redirectTo: "/dashboard" };
   }
 
   revalidatePath("/dashboard");
@@ -464,33 +460,176 @@ async function upsertRequestAction(
     revalidatePath(`/requests/${savedRequestId}`);
   }
 
-  if (status === "form_submitted" && savedRequestId) {
-    await notifyAdminsForRequest(savedRequestId, {
-      title: isResubmit ? "Brief Resubmitted" : "New Request Submitted",
-      body: isResubmit
-        ? `${doctorName} updated the brief after your feedback. Review and continue intake.`
-        : `${doctorName} is ready for production intake. Review the submitted brief now.`,
-      tag: `request-submitted-${savedRequestId}`,
-    });
-  }
-
   await trackStaffEvent(
-    status === "draft"
-      ? "request_draft_saved"
-      : isResubmit
-        ? "request_resubmitted"
-        : "request_submitted",
+    "request_draft_saved",
     { request_id: savedRequestId, company_id: profile.company_id, is_new: !requestId },
     user.id,
   );
 
-  if (status === "draft") {
-    return {
-      redirectTo: savedRequestId ? `/requests/${savedRequestId}` : "/dashboard",
-    };
+  // ?saved=1 makes the draft page show the "Saved, but NOT submitted" popup once.
+  return {
+    redirectTo: savedRequestId ? `/requests/${savedRequestId}?saved=1` : "/dashboard",
+  };
+}
+
+/**
+ * Everything that happens once a request moves from draft to submitted, whether it was
+ * submitted from the form or with "Submit now" on the draft page.
+ */
+async function afterRequestSubmitted({
+  requestId,
+  doctorName,
+  isResubmit,
+  companyId,
+  userId,
+  isNew,
+  missingRecommendedPhotos,
+  source,
+}: {
+  requestId: string;
+  doctorName: string;
+  isResubmit: boolean;
+  companyId: string;
+  userId: string;
+  isNew: boolean;
+  missingRecommendedPhotos: RecommendedPhotoGap[];
+  source: "form" | "draft_page";
+}) {
+  const adminClient = createAdminClient();
+  await adminClient
+    .from("doctor_review_sessions")
+    .update({ status: "revoked" })
+    .eq("request_id", requestId)
+    .eq("status", "active");
+
+  revalidatePath("/dashboard");
+  revalidatePath(`/requests/${requestId}`);
+
+  await notifyAdminsForRequest(requestId, {
+    title: isResubmit ? "Brief Resubmitted" : "New Request Submitted",
+    body: isResubmit
+      ? `${doctorName} updated the brief after your feedback. Review and continue intake.`
+      : `${doctorName} is ready for production intake. Review the submitted brief now.`,
+    tag: `request-submitted-${requestId}`,
+  });
+
+  await trackStaffEvent(
+    isResubmit ? "request_resubmitted" : "request_submitted",
+    {
+      request_id: requestId,
+      company_id: companyId,
+      is_new: isNew,
+      source,
+      missing_recommended_photos: missingRecommendedPhotos.map((gap) => gap.fieldKey).join(","),
+      missing_recommended_photo_count: missingRecommendedPhotos.length,
+    },
+    userId,
+  );
+}
+
+export type SubmitDraftResult =
+  | { status: "submitted"; redirectTo: string }
+  | { status: "missing"; missing: MissingItem[] }
+  | { status: "photo_warning"; gaps: RecommendedPhotoGap[] }
+  | { status: "error"; message: string };
+
+/**
+ * "Submit now" on the draft page: submits a saved draft without opening the form.
+ * Returns what is missing instead when the draft is not complete, and the recommended-photo
+ * gaps when the MR has not yet confirmed "Submit anyway".
+ */
+export async function submitDraftAction(
+  requestId: string,
+  options: { acceptMissingPhotos?: boolean } = {},
+): Promise<SubmitDraftResult> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
+    return { status: "error", message: "Please sign in again." };
   }
 
-  return { redirectTo: "/dashboard" };
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("company_id,role")
+    .eq("id", user.id)
+    .single<{ company_id: string | null; role: string }>();
+  if (!profile?.company_id || profile.role === "supervisor") {
+    return { status: "error", message: "You can't submit this request." };
+  }
+
+  const adminClient = createAdminClient();
+  const { data: draft } = await adminClient
+    .from("requests")
+    .select("id,created_by,status,doctor_name,form_data,admin_rejected_at")
+    .eq("id", requestId)
+    .maybeSingle<{
+      id: string;
+      created_by: string;
+      status: RequestStatus;
+      doctor_name: string;
+      form_data: JsonRecord;
+      admin_rejected_at: string | null;
+    }>();
+
+  if (!draft || draft.created_by !== user.id) {
+    return { status: "error", message: "Only your own drafts can be submitted." };
+  }
+  if (draft.status !== "draft") {
+    return { status: "submitted", redirectTo: "/dashboard" };
+  }
+
+  const data = draft.form_data ?? {};
+  const input = completenessInputFor(draft.doctor_name, data);
+  const missing = findMissingRequiredItems(input);
+  if (missing.length > 0) {
+    return { status: "missing", missing };
+  }
+
+  const validationError = validateFinalRequestSubmission(draft.doctor_name, data);
+  if (validationError) {
+    return { status: "error", message: validationError };
+  }
+
+  const gaps = findMissingRecommendedPhotos(input);
+  if (gaps.length > 0 && !options.acceptMissingPhotos) {
+    return { status: "photo_warning", gaps };
+  }
+
+  // Only move it if it is still a draft, so a double tap can't submit twice.
+  const { data: updated, error } = await adminClient
+    .from("requests")
+    .update({
+      status: "form_submitted",
+      form_submitted_at: new Date().toISOString(),
+      admin_rejection_reason: null,
+      admin_rejected_at: null,
+    })
+    .eq("id", requestId)
+    .eq("status", "draft")
+    .select("id");
+
+  if (error) {
+    console.error(error.message);
+    return { status: "error", message: "Couldn't submit. Please try again." };
+  }
+  if (!updated || updated.length === 0) {
+    return { status: "submitted", redirectTo: "/dashboard" };
+  }
+
+  await afterRequestSubmitted({
+    requestId,
+    doctorName: draft.doctor_name,
+    isResubmit: Boolean(draft.admin_rejected_at),
+    companyId: profile.company_id,
+    userId: user.id,
+    isNew: false,
+    missingRecommendedPhotos: gaps,
+    source: "draft_page",
+  });
+
+  return { status: "submitted", redirectTo: "/dashboard" };
 }
 
 export async function saveRequestDraftAction(formData: FormData) {

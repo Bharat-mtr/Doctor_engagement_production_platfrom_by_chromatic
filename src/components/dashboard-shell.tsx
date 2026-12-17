@@ -144,12 +144,15 @@ export function DashboardShell({
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto bg-background pb-24 md:pb-0">
+        {/* No overflow here: the page itself scrolls, and an overflow value on <main> stops
+            sticky children (like the request form's Submit bar) from sticking. */}
+        <main className="flex-1 bg-background pb-[calc(var(--mobile-nav-height)+1.5rem)] md:pb-0">
           {children}
         </main>
 
-        <nav className="fixed inset-x-0 bottom-0 z-30 border-t bg-background/98 px-3 py-3 backdrop-blur md:hidden">
-          <div className="grid grid-cols-2 gap-2">
+        {/* Height is fixed to --mobile-nav-height so sticky bars can sit right above it. */}
+        <nav className="fixed inset-x-0 bottom-0 z-30 box-content h-[var(--mobile-nav-height)] border-t bg-background/98 px-3 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden">
+          <div className="grid h-full grid-cols-2 items-center gap-2">
             {items.map((item) => {
               const active =
                 pathname === item.href || pathname.startsWith(`${item.href}/`);

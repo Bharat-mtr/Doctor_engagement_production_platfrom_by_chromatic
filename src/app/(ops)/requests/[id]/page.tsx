@@ -5,6 +5,7 @@ import { ArrowLeftIcon, FilmIcon, PencilIcon, VideoIcon, AlertCircleIcon } from 
 import { REQUEST_FORM_FIELDS } from "@/config/request-form";
 import { CommentThread } from "@/components/comment-thread";
 import { DoctorReviewLinkPanel } from "@/components/doctor-review-link-panel";
+import { DraftSubmitPanel } from "@/components/draft-submit-panel";
 import { DoctorStoryboardReviewLinkPanel } from "@/components/doctor-storyboard-review-link-panel";
 import { HeaderActions } from "@/components/header-actions";
 import { PhotoLightbox } from "@/components/photo-lightbox";
@@ -37,6 +38,10 @@ import {
 } from "@/lib/supporting-photos";
 import { getStoryboardKind, StoryboardSlideWithUrl } from "@/lib/storyboard";
 import { requestSubmittedDetailRow } from "@/lib/request-submitted-at";
+import {
+  completenessInputFromSavedRequest,
+  findMissingRequiredItems,
+} from "@/lib/request-completeness";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { withSignedCommentAttachments } from "@/lib/feedback-attachments";
 import { createClient } from "@/lib/supabase/server";
@@ -60,10 +65,14 @@ function getFieldLabel(key: string) {
 
 export default async function OpsRequestDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams?: Promise<{ saved?: string }>;
 }) {
   const { id } = await params;
+  // Set right after Save Draft, to show the "Saved, but NOT submitted" popup once.
+  const justSaved = (await searchParams)?.saved === "1";
   const supabase = await createClient();
 
   const { data: request } = await supabase
@@ -223,6 +232,15 @@ export default async function OpsRequestDetailPage({
       ? "video"
       : "comments";
   const isDraft = request.status === "draft";
+  const draftMissingItems = isDraft
+    ? findMissingRequiredItems(
+        completenessInputFromSavedRequest(
+          request.doctor_name,
+          request.form_data,
+          parseSupportingPhotos(request.form_data.supporting_photos),
+        ),
+      )
+    : [];
   const intakeRow = requestSubmittedDetailRow(request);
 
   return (
@@ -297,6 +315,13 @@ export default async function OpsRequestDetailPage({
                   </AlertDescription>
                 </Alert>
               ) : null}
+              {isDraft ? (
+                <DraftSubmitPanel
+                  requestId={request.id}
+                  missing={draftMissingItems}
+                  justSaved={justSaved}
+                />
+              ) : null}
               {videoUrl && (
                 <Card>
                   <CardHeader>
@@ -362,7 +387,8 @@ export default async function OpsRequestDetailPage({
                   </CardContent>
                 </Card>
               ) : (
-                !videoUrl && (
+                !videoUrl &&
+                !isDraft && (
                   <Card className="border-dashed">
                     <CardContent className="flex flex-col items-center justify-center py-12 text-center">
                       <div className="rounded-sm border bg-muted/50 p-4">

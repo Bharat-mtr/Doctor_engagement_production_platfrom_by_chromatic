@@ -22,7 +22,17 @@ import {
   MAX_SUPPORTING_PHOTOS_PER_FIELD,
   SUPPORTING_PHOTO_FIELD_CONFIGS,
 } from "@/lib/supporting-photos";
+import {
+  findMissingRecommendedPhotos,
+  findMissingRequiredItems,
+  supportingPhotoTargetId,
+  type CompletenessInput,
+  type MissingItem,
+  type RecommendedPhotoGap,
+} from "@/lib/request-completeness";
+import { capture } from "@/lib/track-client";
 import { createClient } from "@/lib/supabase/client";
+import { MissingItemsDialog, RecommendedPhotosDialog } from "@/components/submit-check-dialogs";
 import {
   isRetryableUploadError,
   readRequestFile,
@@ -44,7 +54,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { AlertCircleIcon, CameraIcon, CheckCircle2Icon, PlusIcon, Trash2Icon } from "lucide-react";
 
 const selectClassName =
-  "h-11 w-full rounded-sm border border-input bg-background px-3.5 text-sm outline-none transition-[border-color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30";
+  "h-11 w-full rounded-sm border border-input bg-background px-3.5 text-sm outline-none transition-[border-color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/30 aria-invalid:border-destructive aria-invalid:ring-destructive/20";
 
 const DOCTOR_TYPE_OPTIONS = [
   { value: "KOL", label: "KOL" },
@@ -115,6 +125,22 @@ function buildInitialFormValues(
   }
 
   return initialValues;
+}
+
+/** Scrolls a field or photo box into the middle of the screen and focuses it. */
+function goToTarget(target: string) {
+  const element = document.getElementById(target);
+  if (!element) {
+    return;
+  }
+  element.scrollIntoView({ behavior: "smooth", block: "center" });
+  if (
+    element instanceof HTMLInputElement ||
+    element instanceof HTMLSelectElement ||
+    element instanceof HTMLTextAreaElement
+  ) {
+    element.focus({ preventScroll: true });
+  }
 }
 
 const SAVE_RETRY_DELAYS_MS = [0, 1500, 4000];
@@ -242,6 +268,8 @@ interface NewRequestFormProps {
   initialJourneyAudioPath?: string;
   initialAdditionalReferencePhotos?: AdditionalReferencePhoto[];
   initialSupportingPhotos?: SupportingPhoto[];
+  /** Element id to scroll to on open, e.g. when "Submit now" on the draft page found a gap. */
+  focusTarget?: string;
 }
 
 export function NewRequestForm(props: NewRequestFormProps) {
@@ -276,6 +304,7 @@ export function NewRequestForm(props: NewRequestFormProps) {
       initialAdditionalReferencePhotos={restored.additionalReferencePhotos}
       initialSupportingPhotos={restored.supportingPhotos}
       initialJourneyInputMode={restored.journeyInputMode}
+      focusTarget={props.focusTarget}
       clientRequestId={restored.clientRequestId || fallbackRequestId}
       snapshotKey={snapshotKey}
       wasRestored
@@ -293,6 +322,7 @@ function NewRequestFormInner({
   initialAdditionalReferencePhotos,
   initialSupportingPhotos,
   initialJourneyInputMode,
+  focusTarget,
   clientRequestId,
   snapshotKey,
   wasRestored = false,
@@ -382,10 +412,6 @@ function NewRequestFormInner({
       ),
     [],
   );
-  const requiredActiveFields = useMemo(
-    () => activeFields.filter((field) => field.required),
-    [activeFields],
-  );
 
   const updateFieldValue = (key: string, value: string) => {
     setFormValues((current) => ({
@@ -400,6 +426,41 @@ function NewRequestFormInner({
       field.focus();
     }
   };
+
+  const [missingDialogItems, setMissingDialogItems] = useState<MissingItem[]>([]);
+  const [photoWarningGaps, setPhotoWarningGaps] = useState<RecommendedPhotoGap[]>([]);
+  // Red borders on missing fields: on after the first blocked Submit (or when the draft page
+  // sent the MR here to fix something).
+  const [showMissingMarks, setShowMissingMarks] = useState(Boolean(focusTarget));
+  const skipPhotoWarningRef = useRef(false);
+  const draftButtonRef = useRef<HTMLButtonElement>(null);
+  const finalButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!focusTarget) {
+      return;
+    }
+    // Wait a moment for the form (and restored photos) to lay out.
+    const timer = window.setTimeout(() => goToTarget(focusTarget), 400);
+    return () => window.clearTimeout(timer);
+  }, [focusTarget]);
+
+  // An uploading photo counts as present: the submit waits for uploads to finish anyway.
+  const completenessInput: CompletenessInput = {
+    doctorName: formValues.doctor_name ?? "",
+    values: formValues,
+    hasYoungPhoto: Boolean(youngPhotoPath || youngUploading),
+    hasCurrentPhoto: Boolean(currentPhotoPath || currentUploading),
+    supportingPhotoFieldKeys: Object.entries(supportingPhotoSlots)
+      .filter(([, slots]) => slots.some((slot) => slot.path || slot.uploading))
+      .map(([fieldKey]) => fieldKey),
+  };
+  const missingTargets = new Set(
+    showMissingMarks ? findMissingRequiredItems(completenessInput).map((item) => item.target) : [],
+  );
+  /** Marks a field red while it is still missing. */
+  const invalidProps = (target: string) =>
+    missingTargets.has(target) ? ({ "aria-invalid": true } as const) : {};
 
   const snapshotBody = useMemo(
     () =>
@@ -1036,12 +1097,9 @@ function NewRequestFormInner({
     const form = event.currentTarget;
     const formData = new FormData(form);
     const doctorName = String(formData.get("doctor_name") ?? "").trim();
-    const doctorType = String(formData.get("field_doctor_type") ?? "").trim();
-    const videoDuration = String(formData.get("field_video_duration") ?? "").trim();
-    const youngPhotoAge = String(formData.get("field_young_photo_age") ?? "").trim();
-    const currentPhotoAge = String(formData.get("field_current_photo_age") ?? "").trim();
 
-    if (!doctorName) {
+    // A draft only needs a name. A final submit lists everything missing in a popup below.
+    if (intent === "draft" && !doctorName) {
       setError("Please enter the doctor's full name.");
       setIsSubmitting(false);
       setSubmitIntent(null);
@@ -1089,49 +1147,35 @@ function NewRequestFormInner({
     }
 
     if (intent === "final") {
-      if (!doctorType) {
-        setError("Please select a doctor type.");
+      // Everything missing at once, in one popup, instead of one error at a time.
+      const missing = findMissingRequiredItems(completenessInput);
+      if (missing.length > 0) {
+        setShowMissingMarks(true);
+        setMissingDialogItems(missing);
+        capture("request_submit_blocked_missing", {
+          missing: missing.map((item) => item.key),
+          editing_draft: Boolean(requestId),
+        });
         setIsSubmitting(false);
         setSubmitIntent(null);
-        focusField("field_doctor_type");
         return;
       }
 
-      if (!videoDuration) {
-        setError("Please select the video duration.");
-        setIsSubmitting(false);
-        setSubmitIntent(null);
-        focusField("field_video_duration");
-        return;
-      }
-
-      for (const field of requiredActiveFields) {
-        const value = String(formData.get(`field_${field.key}`) ?? "").trim();
-        if (!value) {
-          setError(`Please complete ${field.label}.`);
+      // Soft warning for recommended photos; "Submit anyway" comes back here with the skip set.
+      if (!skipPhotoWarningRef.current) {
+        const gaps = findMissingRecommendedPhotos(completenessInput);
+        if (gaps.length > 0) {
+          setPhotoWarningGaps(gaps);
+          capture("request_photo_warning_shown", {
+            missing_photos: gaps.map((gap) => gap.fieldKey),
+            editing_draft: Boolean(requestId),
+          });
           setIsSubmitting(false);
           setSubmitIntent(null);
-          focusField(`field_${field.key}`);
           return;
         }
       }
-
-      if (!youngPhotoAge) {
-        setError("Please enter the age in the younger photo.");
-        setIsSubmitting(false);
-        setSubmitIntent(null);
-        focusField("field_young_photo_age");
-        return;
-      }
-
-      if (!currentPhotoAge) {
-        setError("Please enter the current age in the recent photo.");
-        setIsSubmitting(false);
-        setSubmitIntent(null);
-        focusField("field_current_photo_age");
-        return;
-      }
-
+      skipPhotoWarningRef.current = false;
     }
 
     try {
@@ -1294,6 +1338,7 @@ function NewRequestFormInner({
 
     return (
       <div
+        id={supportingPhotoTargetId(fieldKey)}
         className={
           highlight && !hasAttachedPhoto
             ? "mt-3 rounded-sm border border-amber-300 bg-amber-50 px-3 py-3 dark:border-amber-500/40 dark:bg-amber-500/10"
@@ -1484,6 +1529,7 @@ function NewRequestFormInner({
               name="doctor_name"
               required
               placeholder="Dr. Jane Doe"
+              {...invalidProps("doctor_name")}
               value={formValues.doctor_name}
               onChange={(event) => updateFieldValue("doctor_name", event.target.value)}
             />
@@ -1502,6 +1548,7 @@ function NewRequestFormInner({
             <select
               id="field_doctor_type"
               name="field_doctor_type"
+              {...invalidProps("field_doctor_type")}
               required
               value={formValues.doctor_type ?? ""}
               onChange={(event) => updateFieldValue("doctor_type", event.target.value)}
@@ -1526,6 +1573,7 @@ function NewRequestFormInner({
             <select
               id="field_video_duration"
               name="field_video_duration"
+              {...invalidProps("field_video_duration")}
               required
               value={formValues.video_duration ?? ""}
               onChange={(event) => updateFieldValue("video_duration", event.target.value)}
@@ -1574,6 +1622,7 @@ function NewRequestFormInner({
                       <Textarea
                         id={`field_${field.key}`}
                         name={`field_${field.key}`}
+                        {...invalidProps(`field_${field.key}`)}
                         rows={4}
                         required={field.required}
                         placeholder={copy.placeholder}
@@ -1593,6 +1642,7 @@ function NewRequestFormInner({
                           <select
                             id={`field_${field.key}`}
                             name={`field_${field.key}`}
+                            {...invalidProps(`field_${field.key}`)}
                             required={field.required}
                             value={formValues[field.key] ?? ""}
                             onChange={(event) => updateFieldValue(field.key, event.target.value)}
@@ -1611,6 +1661,7 @@ function NewRequestFormInner({
                           <Input
                             id={`field_${field.key}`}
                             name={`field_${field.key}`}
+                            {...invalidProps(`field_${field.key}`)}
                             required={field.required}
                             placeholder={copy.placeholder}
                             value={formValues[field.key] ?? ""}
@@ -1747,6 +1798,7 @@ function NewRequestFormInner({
               <Input
                 id="field_young_photo_age"
                 name="field_young_photo_age"
+                {...invalidProps("field_young_photo_age")}
                 type="number"
                 min="1"
                 required
@@ -1766,6 +1818,7 @@ function NewRequestFormInner({
               <Input
                 id="young_photo"
                 type="file"
+                {...invalidProps("young_photo")}
                 accept={PHOTO_ACCEPT}
                 onChange={handleYoungPhotoChange}
               />
@@ -1794,6 +1847,7 @@ function NewRequestFormInner({
               <Input
                 id="field_current_photo_age"
                 name="field_current_photo_age"
+                {...invalidProps("field_current_photo_age")}
                 type="number"
                 min="1"
                 required
@@ -1813,6 +1867,7 @@ function NewRequestFormInner({
               <Input
                 id="current_photo"
                 type="file"
+                {...invalidProps("current_photo")}
                 accept={PHOTO_ACCEPT}
                 onChange={handleCurrentPhotoChange}
               />
@@ -1947,13 +2002,6 @@ function NewRequestFormInner({
           <AlertDescription>{photoLimitNotice}</AlertDescription>
         </Alert>
       ) : null}
-      {error ? (
-        <Alert variant="destructive">
-          <AlertCircleIcon />
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
-      ) : null}
-
       {autofillError ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
@@ -1961,28 +2009,84 @@ function NewRequestFormInner({
         </Alert>
       ) : null}
 
-      <div className="sticky bottom-0 z-20 mb-4 flex flex-col gap-3 border bg-background/95 px-4 pt-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] backdrop-blur md:mb-0 md:flex-row md:justify-end md:p-4">
-        <Button
-          type="submit"
-          value="draft"
-          disabled={isSubmitting}
-          variant="outline"
-          className="w-full sm:w-auto"
-        >
-          {isSubmitting && submitIntent === "draft"
-            ? "Saving..."
-            : isEditingDraft
-              ? "Save Draft Changes"
-              : "Save Draft"}
-        </Button>
-        <Button type="submit" value="final" disabled={isSubmitting} className="w-full sm:w-auto">
-          {isSubmitting && submitIntent === "final"
-            ? "Submitting..."
-            : isEditingDraft
-              ? "Submit Final"
-              : "Submit Request"}
-        </Button>
+      {/* Stays on screen while scrolling. On phones it sits just above the bottom nav. */}
+      <div className="sticky bottom-[calc(var(--mobile-nav-height)+1px+env(safe-area-inset-bottom))] z-20 space-y-2 border bg-background/95 p-3 backdrop-blur md:bottom-0 md:p-4">
+        {/* Errors live in the bar so they are always visible, not 7,000px down the page. */}
+        {error ? (
+          <Alert variant="destructive" aria-live="polite" className="py-2">
+            <AlertCircleIcon />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        ) : null}
+        <div className="flex flex-row-reverse gap-2 md:flex-row md:justify-end md:gap-3">
+          <Button
+            ref={draftButtonRef}
+            type="submit"
+            value="draft"
+            disabled={isSubmitting}
+            variant="outline"
+            className="shrink-0"
+          >
+            {isSubmitting && submitIntent === "draft" ? "Saving..." : "Save draft"}
+          </Button>
+          <Button
+            ref={finalButtonRef}
+            type="submit"
+            value="final"
+            disabled={isSubmitting}
+            className="min-w-0 flex-1 md:flex-none"
+          >
+            {isSubmitting && submitIntent === "final"
+              ? "Submitting..."
+              : isEditingDraft
+                ? "Submit Final"
+                : "Submit Request"}
+          </Button>
+        </div>
       </div>
+
+      <MissingItemsDialog
+        open={missingDialogItems.length > 0}
+        items={missingDialogItems}
+        onClose={() => setMissingDialogItems([])}
+        onGoTo={(item) => {
+          setMissingDialogItems([]);
+          // After the popup has closed, so it doesn't take focus back.
+          window.setTimeout(() => goToTarget(item.target), 0);
+        }}
+        secondaryAction={{
+          label: "Save draft for now",
+          onClick: () => {
+            setMissingDialogItems([]);
+            if (draftButtonRef.current) {
+              formRef.current?.requestSubmit(draftButtonRef.current);
+            }
+          },
+        }}
+      />
+
+      <RecommendedPhotosDialog
+        open={photoWarningGaps.length > 0}
+        gaps={photoWarningGaps}
+        onClose={() => setPhotoWarningGaps([])}
+        onAddPhotos={() => {
+          const first = photoWarningGaps[0];
+          setPhotoWarningGaps([]);
+          if (first) {
+            window.setTimeout(() => goToTarget(first.target), 0);
+          }
+        }}
+        onSubmitAnyway={() => {
+          setPhotoWarningGaps([]);
+          skipPhotoWarningRef.current = true;
+          capture("request_photo_warning_submit_anyway", {
+            missing_photos: photoWarningGaps.map((gap) => gap.fieldKey),
+          });
+          if (finalButtonRef.current) {
+            formRef.current?.requestSubmit(finalButtonRef.current);
+          }
+        }}
+      />
     </form>
   );
 }

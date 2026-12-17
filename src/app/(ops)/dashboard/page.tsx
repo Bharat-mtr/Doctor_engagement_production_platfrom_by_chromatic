@@ -43,7 +43,7 @@ import { RequestRow } from "@/lib/types";
 const STATUS_OPTIONS = [
   { value: "all", label: "All Statuses" },
   { value: "returned_draft", label: "Returned for edits" },
-  { value: "draft", label: "Draft" },
+  { value: "draft", label: "Not submitted (drafts)" },
   { value: "form_submitted", label: "Form Submitted" },
   { value: "storyboard_in_progress", label: "Storyboard In Progress" },
   { value: "storyboard_review", label: "Storyboard Review" },
@@ -114,6 +114,10 @@ async function OpsRequestsTable({
                       </p>
                     ) : null}
                   </>
+                ) : request.status === "draft" ? (
+                  <p className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+                    Not submitted — tap to finish
+                  </p>
                 ) : (
                   <p className="mt-1 text-xs uppercase tracking-[0.1em] text-muted-foreground">
                     {(() => {
@@ -195,6 +199,10 @@ async function OpsRequestsTable({
                         </span>
                       ) : null}
                     </span>
+                  ) : request.status === "draft" ? (
+                    <span className="text-xs font-medium text-amber-700 dark:text-amber-400">
+                      Not submitted yet
+                    </span>
                   ) : (
                     (() => {
                       const meta = requestSubmittedListMeta(request);
@@ -251,9 +259,16 @@ export default async function OpsDashboardPage({
     ).length ?? 0;
   const returnedForEditsCount =
     summaryRequests?.filter((r) => isReturnedForEditsRequest(r)).length ?? 0;
-  const needsAttentionCount = inReviewCount + returnedForEditsCount;
   const draftCount =
     summaryRequests?.filter((r) => r.status === "draft").length ?? 0;
+  // Every unsubmitted draft needs the MR (returned-for-edits drafts are drafts too).
+  const needsAttentionCount = inReviewCount + draftCount;
+  const plainDraftCount = draftCount - returnedForEditsCount;
+  const needsAttentionParts = [
+    plainDraftCount > 0 ? `${plainDraftCount} not submitted` : "",
+    returnedForEditsCount > 0 ? `${returnedForEditsCount} returned for edits` : "",
+    inReviewCount > 0 ? `${inReviewCount} storyboard to review` : "",
+  ].filter(Boolean);
 
   return (
     <section className="mx-auto max-w-6xl px-4 py-5 md:px-6 md:py-8 lg:px-8">
@@ -291,19 +306,38 @@ export default async function OpsDashboardPage({
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-              <CardTitle className="text-sm font-medium">Needs Attention</CardTitle>
-              <TriangleAlertIcon className="size-4 text-muted-foreground" />
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-semibold">{needsAttentionCount}</div>
-              <p className="text-xs text-muted-foreground">
-                Storyboard review, changes requested, and intakes returned by admin for edits
-                {returnedForEditsCount > 0 ? ` (${returnedForEditsCount} returned)` : ""}.
-              </p>
-            </CardContent>
-          </Card>
+          {/* Tapping opens the list of unsubmitted drafts when there are any. */}
+          <Link
+            href={draftCount > 0 ? "/dashboard?status=draft#requests" : "/dashboard#requests"}
+            className="block rounded-sm transition-colors hover:bg-muted/30"
+          >
+            <Card
+              className={
+                needsAttentionCount > 0
+                  ? "h-full border-amber-400 bg-amber-50/60 dark:border-amber-500/50 dark:bg-amber-500/10"
+                  : "h-full"
+              }
+            >
+              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                <CardTitle className="text-sm font-medium">Needs Attention</CardTitle>
+                <TriangleAlertIcon
+                  className={
+                    needsAttentionCount > 0
+                      ? "size-4 text-amber-600"
+                      : "size-4 text-muted-foreground"
+                  }
+                />
+              </CardHeader>
+              <CardContent>
+                <div className="text-2xl font-semibold">{needsAttentionCount}</div>
+                <p className="text-xs text-muted-foreground">
+                  {needsAttentionParts.length > 0
+                    ? `${needsAttentionParts.join(" · ")}.`
+                    : "Unsubmitted drafts, storyboards to review, and intakes returned for edits."}
+                </p>
+              </CardContent>
+            </Card>
+          </Link>
 
           <Card>
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
@@ -328,7 +362,7 @@ export default async function OpsDashboardPage({
           </Card>
         </div>
 
-        <Card>
+        <Card id="requests" className="scroll-mt-20">
           <CardHeader className="gap-4 pb-0">
             <div>
               <CardTitle className="text-base">Requests</CardTitle>
@@ -352,6 +386,8 @@ export default async function OpsDashboardPage({
               <div className="relative">
                 <SlidersHorizontalIcon className="absolute left-3 top-3.5 size-4 text-muted-foreground" />
                 <select
+                  // key: re-render when the status changes in the URL (e.g. tapping Needs Attention).
+                  key={status}
                   name="status"
                   defaultValue={status}
                   className={`${selectClassName} appearance-none pl-10`}

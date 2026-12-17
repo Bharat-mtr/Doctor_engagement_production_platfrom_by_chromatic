@@ -20,10 +20,15 @@ function normalizeInitialFormData(formData: RequestRow["form_data"]) {
 
 export default async function EditDraftRequestPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams?: Promise<{ focus?: string }>;
 }) {
   const { id } = await params;
+  // ?focus=<field id>: set by "Submit now" on the draft page to open the first missing field.
+  const rawFocus = (await searchParams)?.focus ?? "";
+  const focusTarget = /^[a-z0-9_]+$/i.test(rawFocus) ? rawFocus : undefined;
   const supabase = await createClient();
 
   const { data: request } = await supabase
@@ -75,6 +80,7 @@ export default async function EditDraftRequestPage({
           request.form_data.additional_reference_photos,
         )}
         initialSupportingPhotos={parseSupportingPhotos(request.form_data.supporting_photos)}
+        focusTarget={focusTarget}
       />
     </div>
   );
